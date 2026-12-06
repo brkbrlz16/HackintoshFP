@@ -34,15 +34,10 @@ ifeq ($(UNAME),Darwin)
   PAIR_LIBS  := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a \
                 $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS)
   TEST_LIBS  := $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a
-  # Discover OpenCV rather than assume its layout: find the directory that
-  # actually contains opencv2/opencv.hpp, and the dir holding the dylibs.
-  OPENCV_PREFIX ?= $(shell brew --prefix opencv 2>/dev/null)
-  OPENCV_HDR    := $(shell find -L $(OPENCV_PREFIX)/include -type f -name opencv.hpp -path '*/opencv2/*' 2>/dev/null | head -1)
-  OPENCV_INCROOT := $(patsubst %/opencv2/opencv.hpp,%,$(OPENCV_HDR))
-  OPENCV_LIBDL  := $(shell find -L $(OPENCV_PREFIX)/lib -name 'libopencv_core*.dylib' 2>/dev/null | head -1)
-  OPENCV_LIBDIR := $(dir $(OPENCV_LIBDL))
-  OPENCV_CFLAGS := $(if $(OPENCV_INCROOT),-I$(OPENCV_INCROOT),)
-  OPENCV_LIBS   := -L$(OPENCV_LIBDIR) -lopencv_core -lopencv_imgproc -lopencv_features2d -lopencv_flann
+  # Get include paths and the complete module/link list from the installed
+  # OpenCV package metadata instead of guessing its versioned library names.
+  OPENCV_CFLAGS := $(shell pkg-config --cflags opencv4 2>/dev/null)
+  OPENCV_LIBS   := $(shell pkg-config --libs opencv4 2>/dev/null)
   MATCH_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a \
                 $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS) $(OPENCV_LIBS)
   SIGN       := codesign --force --sign -
