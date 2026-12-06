@@ -1,0 +1,43 @@
+name: Build fpprobe
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libusb and OpenSSL
+        run: brew install libusb openssl@3
+
+      - name: Build
+        run: make
+
+      - name: Test against a simulated reader
+        run: make test
+
+      - name: Check the binary is self-contained
+        run: |
+          file build/fpprobe
+          otool -L build/fpprobe
+          if otool -L build/fpprobe | grep -E '/usr/local|/opt/homebrew'; then
+            echo "fpprobe still links a Homebrew library"; exit 1
+          fi
+          ./build/fpprobe --version
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/fpprobe docs/RUNNING.md dist/
+          tar -czf fpprobe-macos-x86_64.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fpprobe-macos-x86_64
+          path: fpprobe-macos-x86_64.tar.gz
