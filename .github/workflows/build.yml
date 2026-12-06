@@ -1,3 +1,4 @@
+
 name: Build HackintoshFP
 
 on:
@@ -7,16 +8,48 @@ on:
 jobs:
   build:
     runs-on: macos-26-intel
+
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: brew install libusb openssl@3 opencv dylibbundler
+        run: |
+          brew install libusb openssl@3 opencv@4 dylibbundler
 
-      - name: Build fpprobe + fppair (self-contained)
+      - name: Verify dependencies
+        run: |
+          echo "Architecture:"
+          uname -m
+
+          echo "Homebrew prefix:"
+          brew --prefix
+
+          echo "OpenCV 4 prefix:"
+          brew --prefix opencv@4
+
+          echo "OpenCV version:"
+          grep -E '#define CV_VERSION ' \
+            "$(brew --prefix opencv@4)/include/opencv4/opencv2/core/version.hpp" \
+            || true
+
+          echo "OpenCV libraries:"
+          ls -la "$(brew --prefix opencv@4)/lib/" | grep opencv
+
+          echo "Required modules:"
+          for lib in core imgproc features2d flann; do
+            test -e "$(brew --prefix opencv@4)/lib/libopencv_${lib}.dylib" \
+              || {
+                echo "Missing OpenCV module: $lib"
+                exit 1
+              }
+          done
+
+      - name: Build fpprobe + fppair
         run: make
 
       - name: Test against a simulated reader
@@ -25,35 +58,61 @@ jobs:
       - name: Check fpprobe/fppair are self-contained
         run: |
           for b in build/fpprobe build/fppair; do
-            file "$b"; otool -L "$b"
+            file "$b"
+            otool -L "$b"
+
             if otool -L "$b" | grep -E '/usr/local|/opt/homebrew'; then
-              echo "$b still links a Homebrew library"; exit 1
+              echo "$b still links a Homebrew library"
+              exit 1
             fi
           done
+
           ./build/fpprobe --version
           ./build/fppair --version
 
-      - name: OpenCV layout (diagnostic)
+      - name: OpenCV layout diagnostics
         run: |
-          echo "prefix: $(brew --prefix opencv 2>/dev/null)"
-          echo "-- opencv.hpp --"; find -L "$(brew --prefix opencv)" -name opencv.hpp 2>/dev/null | head
-          echo "-- mat.hpp --";    find -L "$(brew --prefix opencv)" -name mat.hpp 2>/dev/null | head
-          echo "-- libs --";       find -L "$(brew --prefix opencv)/lib" -name 'libopencv_core*' 2>/dev/null | head
-          echo "-- make vars --";  make -p 2>/dev/null | grep -E '^OPENCV_(INCROOT|CFLAGS|LIBS|LIBDIR) ' || true
+          OPENCV="$(brew --prefix opencv@4)"
 
-      - name: Build fpmatch (OpenCV)
+          echo "OpenCV prefix: $OPENCV"
+
+          echo "-- Headers --"
+          find -L "$OPENCV/include" \
+            -name opencv.hpp -o -name features2d.hpp
+
+          echo "-- Libraries --"
+          find -L "$OPENCV/lib" \
+            -name 'libopencv*.dylib'
+
+          echo "-- Make variables --"
+          make -pn 2>/dev/null | grep -E \
+            '^OPENCV_(PREFIX|HDR|INCROOT|LIBDL|LIBDIR|CFLAGS|LIBS) ?[:=]' \
+            || true
+
+      - name: Build fpmatch
         run: make fpmatch
 
       - name: Package
         run: |
           mkdir -p dist
+
           cp build/fpprobe build/fppair build/fpmatch docs/RUNNING.md dist/
-          # Bundle fpmatch's OpenCV dylibs next to it so it runs without Homebrew.
-          dylibbundler -od -b -x dist/fpmatch -d dist/libs -p @executable_path/libs
+
+          # Bundle OpenCV dylibs next to fpmatch.
+          dylibbundler \
+            -od \
+            -b \
+            -x dist/fpmatch \
+            -d dist/libs \
+            -p @executable_path/libs
+
+          echo "Final dependencies:"
           otool -L dist/fpmatch
+
           tar -czf hackintoshfp-macos-x86_64.tar.gz -C dist .
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
           name: hackintoshfp-macos-x86_64
           path: hackintoshfp-macos-x86_64.tar.gz
