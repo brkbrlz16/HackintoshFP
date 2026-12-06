@@ -1,0 +1,171 @@
+/* mock_dev.c - simulated Goodix 27c6:5125 MCU for host-side tests
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Parses A0 command frames sent in 64-byte packets and answers like the
+ * reader: an ACK frame (0xB0 {cmd,1}) for commands without the "more" bit,
+ * then the data response, split into 64-byte packets.
+ */
+#include <string.h>
+#include "mock_dev.h"
+
+void mock_init(mock_dev *m)
+{
+    memset(m, 0, sizeof(*m));
+    strcpy(m->version, "GF_ST411SEC_APP_12508");
+    m->chipid = 0x2504;
+    m->mcu_state[0] = 0x01;
+    for (int i = 0; i < 64; i++)
+        m->otp[i] = (uint8_t)(0x40 + i);
+    m->seal.status = m->wb.status = m->hash.status = 1;
+}
+
+static void push_frame(mock_dev *m, uint8_t cmd, const uint8_t *data, uint16_t dlen)
+{
+    uint8_t f[1024];
+    uint16_t paylen = (uint16_t)(dlen + 4);
+    uint16_t total = (uint16_t)(paylen + 4);
+    f[0] = 0xA0;
+    f[1] = (uint8_t)paylen;
+    f[2] = (uint8_t)(paylen >> 8);
+    f[3] = (uint8_t)(f[0] + f[1] + f[2]);
+    f[4] = cmd;
+    f[5] = (uint8_t)(dlen + 1);
+    f[6] = (uint8_t)((dlen + 1) >> 8);
+    memcpy(f + 7, data, dlen);
+    f[7 + dlen] = 0x88;
+    for (uint16_t off = 0; off < total; off += 64) {
+        uint16_t n = (uint16_t)(total - off > 64 ? 64 : total - off);
+        memset(m->pkts[m->tail], 0, 64);
+        memcpy(m->pkts[m->tail], f + off, n);
+        m->pktlen[m->tail] = 64;
+        m->tail = (m->tail + 1) % MOCK_MAX_PKTS;
+    }
+}
+
+static void answer_record(mock_dev *m, uint32_t type, const mock_rec *rec)
+{
+    uint8_t d[600];
+    uint16_t n = 0;
+    d[n++] = (uint8_t)rec->status;
+    if (rec->status == 0) {
+        d[n++] = (uint8_t)type;         d[n++] = (uint8_t)(type >> 8);
+        d[n++] = (uint8_t)(type >> 16); d[n++] = (uint8_t)(type >> 24);
+        d[n++] = (uint8_t)rec->len;     d[n++] = (uint8_t)(rec->len >> 8);
+        d[n++] = 0;                     d[n++] = 0;
+        memcpy(d + n, rec->data, rec->len);
+        n = (uint16_t)(n + rec->len);
+    }
+    push_frame(m, 0xE6, d, n);
+}
+
+static void handle(mock_dev *m, const uint8_t *f)
+{
+    uint8_t cmd = f[4];
+    uint16_t dlen = (uint16_t)((f[5] | (f[6] << 8)) - 1);
+    const uint8_t *data = f + 7;
+
+    if (m->ncmds < MOCK_MAX_LOG)
+        m->cmd_log[m->ncmds++] = cmd;
+    if (m->silent)
+        return;
+    if (!(cmd & 1)) {
+        uint8_t ack[2] = { cmd, 0x01 };
+        push_frame(m, 0xB0, ack, 2);
+    }
+    switch (cmd) {
+    case 0xA8: {
+        uint8_t v[64] = { 0 };
+        memcpy(v, m->version, strlen(m->version));
+        push_frame(m, 0xA8, v, 64);
+        break;
+    }
+    case 0xAF:
+        push_frame(m, 0xAE, m->mcu_state, 16);
+        break;
+    case 0x82:
+        if (m->chip_fail_count > 0) {
+            m->chip_fail_count--;
+            uint8_t z[4] = { 0 };
+            push_frame(m, 0x82, z, 4);
+        } else {
+            uint8_t c[4] = { 0, (uint8_t)m->chipid, (uint8_t)(m->chipid >> 8), 0 };
+            push_frame(m, 0x82, c, 4);
+        }
+        break;
+    case 0xA6:
+        push_frame(m, 0xA6, m->otp, 64);
+        break;
+    case 0xA2: {
+        uint8_t ok = 0;
+        push_frame(m, 0xA2, &ok, 1);
+        break;
+    }
+    case 0xE4: {
+        uint32_t type = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+                        ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+        (void)dlen;
+        if (type == FP_DT_PSK_SEAL)
+            answer_record(m, type, &m->seal);
+        else if (type == FP_DT_PSK_WB)
+            answer_record(m, type, &m->wb);
+        else if (type == FP_DT_PSK_HASH)
+            answer_record(m, type, &m->hash);
+        else {
+            mock_rec none = { .status = 1 };
+            answer_record(m, type, &none);
+        }
+        break;
+    }
+    default:
+        break;   /* NOP, 0x97: no data response */
+    }
+}
+
+static int m_write(void *ctx, const uint8_t *buf, size_t n)
+{
+    mock_dev *m = ctx;
+    if (m->txlen + n > sizeof(m->tx))
+        m->txlen = 0;
+    memcpy(m->tx + m->txlen, buf, n);
+    m->txlen += n;
+    if (m->txlen >= 4) {
+        size_t total = (size_t)(m->tx[1] | (m->tx[2] << 8)) + 4;
+        if (m->txlen >= total) {
+            memcpy(m->last_frame, m->tx, total);
+            m->last_frame_len = total;
+            handle(m, m->tx);
+            m->txlen = 0;     /* rest of the packet is padding */
+        }
+    }
+    return (int)n;
+}
+
+static int m_read(void *ctx, uint8_t *buf, size_t cap, int tmo)
+{
+    mock_dev *m = ctx;
+    (void)tmo;
+    if (m->head == m->tail)
+        return 0;
+    int n = m->pktlen[m->head];
+    if ((size_t)n > cap)
+        n = (int)cap;
+    memcpy(buf, m->pkts[m->head], (size_t)n);
+    m->head = (m->head + 1) % MOCK_MAX_PKTS;
+    return n;
+}
+
+void mock_attach(mock_dev *m, fp_io *io)
+{
+    io->ctx = m;
+    io->write = m_write;
+    io->read = m_read;
+    io->sleep_ms = NULL;
+}
+
+int mock_saw_cmd(const mock_dev *m, uint8_t cmd)
+{
+    for (int i = 0; i < m->ncmds; i++)
+        if (m->cmd_log[i] == cmd)
+            return 1;
+    return 0;
+}

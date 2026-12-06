@@ -1,0 +1,48 @@
+/* mock_dev.h - simulated Goodix 27c6:5125 MCU for host-side tests
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef MOCK_DEV_H
+#define MOCK_DEV_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "fp_proto.h"
+
+#define MOCK_MAX_PKTS 512
+#define MOCK_MAX_LOG  256
+
+typedef struct mock_rec {
+    int      status;          /* 0 = present, 1 = no data */
+    uint8_t  data[512];
+    uint16_t len;
+} mock_rec;
+
+typedef struct mock_dev {
+    /* behaviour */
+    int      silent;          /* never answer anything */
+    char     version[64];
+    uint8_t  mcu_state[16];
+    uint16_t chipid;
+    int      chip_fail_count; /* chip-ID reads that fail before succeeding */
+    uint8_t  otp[64];
+    mock_rec seal, wb, hash;
+
+    /* observed traffic */
+    uint8_t  last_frame[4096];
+    size_t   last_frame_len;
+    uint8_t  cmd_log[MOCK_MAX_LOG];
+    int      ncmds;
+
+    /* internals */
+    uint8_t  tx[4096];
+    size_t   txlen;
+    uint8_t  pkts[MOCK_MAX_PKTS][64];
+    int      pktlen[MOCK_MAX_PKTS];
+    int      head, tail;
+} mock_dev;
+
+void mock_init(mock_dev *m);
+void mock_attach(mock_dev *m, fp_io *io);
+int  mock_saw_cmd(const mock_dev *m, uint8_t cmd);
+
+#endif
