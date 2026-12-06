@@ -34,8 +34,15 @@ ifeq ($(UNAME),Darwin)
   PAIR_LIBS  := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a \
                 $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS)
   TEST_LIBS  := $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a
-  OPENCV_CFLAGS := $(shell pkg-config --cflags opencv4 2>/dev/null)
-  OPENCV_LIBS   := $(shell pkg-config --libs opencv4 2>/dev/null)
+  # Homebrew keeps opencv's pkg-config file outside the default search path.
+  OPENCV_PREFIX ?= $(shell brew --prefix opencv 2>/dev/null)
+  ifeq ($(shell PKG_CONFIG_PATH=$(OPENCV_PREFIX)/lib/pkgconfig pkg-config --exists opencv4 && echo y),y)
+    OPENCV_CFLAGS := $(shell PKG_CONFIG_PATH=$(OPENCV_PREFIX)/lib/pkgconfig pkg-config --cflags opencv4)
+    OPENCV_LIBS   := $(shell PKG_CONFIG_PATH=$(OPENCV_PREFIX)/lib/pkgconfig pkg-config --libs opencv4)
+  else
+    OPENCV_CFLAGS := -I$(OPENCV_PREFIX)/include/opencv4
+    OPENCV_LIBS   := -L$(OPENCV_PREFIX)/lib -lopencv_core -lopencv_imgproc -lopencv_features2d -lopencv_flann
+  endif
   MATCH_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a \
                 $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS) $(OPENCV_LIBS)
   SIGN       := codesign --force --sign -
