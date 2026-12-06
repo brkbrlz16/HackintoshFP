@@ -11,8 +11,8 @@ BUILD  := build
 
 CORE_SRC  := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c
 PROBE_SRC := $(CORE_SRC) src/fp_usb.c src/fpprobe.c
-PAIR_SRC  := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_usb.c src/fppair.c
-TEST_SRC  := $(CORE_SRC) src/fp_pair.c src/fp_tls.c tests/mock_dev.c tests/test_main.c
+PAIR_SRC  := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_usb.c src/fppair.c
+TEST_SRC  := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c tests/mock_dev.c tests/test_main.c
 HEADERS   := $(wildcard src/*.h tests/*.h)
 
 UNAME := $(shell uname -s)

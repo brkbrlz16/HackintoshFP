@@ -182,6 +182,25 @@ int fp_tls_pump_handshake(fp_tls *t, fp_io *io, char *err, size_t errlen)
     return -4;
 }
 
+int fp_tls_feed(fp_tls *t, const uint8_t *rec, size_t n)
+{
+    g_server_psk = t->psk;
+    return BIO_write(t->rbio, rec, (int)n) > 0 ? 0 : -1;
+}
+
+int fp_tls_recv(fp_tls *t, uint8_t *out, size_t cap)
+{
+    int n;
+    g_server_psk = t->psk;
+    n = SSL_read(t->ssl, out, (int)cap);
+    if (n > 0)
+        return n;
+    int e = SSL_get_error(t->ssl, n);
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+        return 0;
+    return -1;
+}
+
 int fp_tls_selftest(const uint8_t psk[32], int mismatch_key,
                     char *cipher, size_t clen, char *version, size_t vlen)
 {

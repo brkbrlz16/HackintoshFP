@@ -28,6 +28,12 @@ int fp_tls_pump_handshake(fp_tls *t, fp_io *io, char *err, size_t errlen);
 const char *fp_tls_cipher(fp_tls *t);
 const char *fp_tls_version(fp_tls *t);
 
+/* After the handshake: feed one decrypted-channel record (the payload of a B0
+ * frame) in, and pull decrypted application bytes out. fp_tls_recv returns the
+ * byte count (>0), 0 when nothing is ready yet, or <0 on a channel error. */
+int fp_tls_feed(fp_tls *t, const uint8_t *rec, size_t n);
+int fp_tls_recv(fp_tls *t, uint8_t *out, size_t cap);
+
 /* In-process loopback self-test: our server vs an OpenSSL PSK client over a
  * memory BIO pair, no hardware. With matching keys it must complete and report
  * cipher/version; with mismatched keys it must fail. Returns 0 on the expected

@@ -33,6 +33,8 @@ typedef struct mock_dev {
     uint8_t  cmd_log[MOCK_MAX_LOG];
     int      ncmds;
     int      writes;
+    uint8_t  img_payload[8192];
+    uint16_t img_payload_len;
 
     /* internals */
     uint8_t  tx[4096];

@@ -28,6 +28,8 @@
 #define FP_CMD_MCU_WRITE    0xE0   /* production write (pairing key). Gated. */
 #define FP_CMD_TLS_INIT     0xD1   /* {0,0}: MCU starts TLS, sends ClientHello */
 #define FP_CMD_TLS_CONFIRM  0xD4   /* {0,0}: host confirms handshake complete */
+#define FP_CMD_DOWNLOAD_CONFIG 0x90 /* 224-byte sensor config (runtime) */
+#define FP_CMD_SETMODE_IMAGE   0x20 /* {1,0}: expose and push one image frame */
 
 /* Production data types (MCU read) */
 #define FP_DT_PSK_SEAL      0xBB010002u  /* host seal + entropy (Windows: DPAPI blob) */
@@ -84,5 +86,9 @@ int fp_mcu_read(fp_io *io, uint32_t type, uint8_t *out, uint16_t *len,
  * Returns 0 if the MCU accepted (status 0), -5 if it rejected,
  * -10 if the write gate is off, other <0 on transport error. */
 int fp_mcu_write(fp_io *io, const uint8_t *tlv, uint16_t len);
+
+/* CRC-32/MPEG-2 (poly 0x04C11DB7, init 0xFFFFFFFF, no final xor), as used by
+ * the reader for image data and the baseline file. */
+uint32_t fp_crc32_mpeg2(const uint8_t *data, size_t len, uint32_t crc);
 
 #endif

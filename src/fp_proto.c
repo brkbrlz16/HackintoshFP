@@ -22,13 +22,17 @@ int fp_write_enabled = 0;
 int fp_cmd_allowed(uint8_t cmd)
 {
     switch (cmd) {
-    /* Firmware / erase / config: never sendable, whatever the gate says.
-     * Listed explicitly so the intent is unmistakable. */
+    /* Firmware erase / flash: never sendable, whatever the gate says. */
     case 0xA4:   /* ClearApp (erase application firmware) */
     case 0xF0:   /* firmware slice */
     case 0xF4:   /* firmware finish */
-    case 0x90:   /* DownloadConfig */
         return 0;
+
+    /* Sensor runtime setup, needed to expose and capture. Not firmware and
+     * not persistent (re-sent on every init, as the Windows/Linux drivers do). */
+    case FP_CMD_DOWNLOAD_CONFIG:   /* 0x90 */
+    case FP_CMD_SETMODE_IMAGE:     /* 0x20 */
+        return 1;
 
     /* The single write command, only when a tool has opted in. */
     case FP_CMD_MCU_WRITE:
@@ -327,4 +331,23 @@ int fp_mcu_write(fp_io *io, const uint8_t *tlv, uint16_t len)
             io->sleep_ms(io->ctx, 200);
     }
     return r;
+}
+
+static uint32_t crc32_tab[256];
+static int crc32_ready;
+
+uint32_t fp_crc32_mpeg2(const uint8_t *data, size_t len, uint32_t crc)
+{
+    if (!crc32_ready) {
+        for (int i = 0; i < 256; i++) {
+            uint32_t c = (uint32_t)i << 24;
+            for (int k = 0; k < 8; k++)
+                c = (c & 0x80000000u) ? ((c << 1) ^ 0x04C11DB7u) : (c << 1);
+            crc32_tab[i] = c;
+        }
+        crc32_ready = 1;
+    }
+    for (size_t i = 0; i < len; i++)
+        crc = (crc << 8) ^ crc32_tab[(uint8_t)((data[i]) ^ (crc >> 24))];
+    return crc;
 }

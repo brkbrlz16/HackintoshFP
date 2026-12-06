@@ -71,8 +71,21 @@ Then test coexistence on your hardware:
 | `--write` | generate, write and verify the macOS pairing key |
 | `--check` | is the macOS key still the one the reader uses? |
 | `--handshake` | open a TLS session with the stored key (proves the key works; writes nothing) |
+| `--capture` | bring the sensor up and save one image you can look at (writes nothing persistent) |
 | `--backup FILE` | save a read-only snapshot and stop |
 | `-v` | print USB frames (key material redacted) |
+
+After the handshake works, try capturing an image. Hold a finger on the reader
+while it runs:
+
+```sh
+sudo ./fppair --capture | tee ~/Desktop/fppair-capture.txt
+```
+
+On success it writes `~/Desktop/goodix-image.pgm` (open it in Preview) and the
+raw 16-bit frame `goodix-image-raw.bin`. This downloads the sensor's runtime
+config (not firmware) and exposes one frame; it writes nothing persistent to
+the reader. If no image comes back, re-run with `-v` and send the output.
 
 After a successful `--write`, confirm the encrypted channel actually opens:
 

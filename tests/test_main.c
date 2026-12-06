@@ -10,6 +10,8 @@
 #include "fp_dpapi.h"
 #include "fp_pair.h"
 #include "fp_tls.h"
+#include "fp_img.h"
+#include "fp_capture.h"
 #include "mock_dev.h"
 
 static int fails = 0, checks = 0;
@@ -58,8 +60,11 @@ static void test_allowlist(void)
 {
     /* 0xD1/0xD4 (TLS setup) are allowed now; everything here stays forbidden.
      * 0xE0 is refused because the write gate is off in this test. */
-    static const uint8_t forbidden[] = { 0xE0, 0xA4, 0xF0, 0xF4, 0x90,
-                                         0x20, 0x32, 0x34, 0x36, 0xD2 };
+    /* firmware erase/flash always forbidden; FDT/POV not enabled in this build;
+     * 0xE0 refused because the write gate is off here. 0x90/0x20 are allowed
+     * now (sensor setup/capture). */
+    static const uint8_t forbidden[] = { 0xE0, 0xA4, 0xF0, 0xF4,
+                                         0x32, 0x34, 0x36, 0xD2 };
     mock_dev m; fp_io io;
     mock_init(&m); mock_attach(&m, &io);
     for (size_t i = 0; i < sizeof(forbidden); i++) {
@@ -360,10 +365,9 @@ static void test_write_gate(void)
     CHECK(m.writes == 0);
     /* firmware/erase/config can never be sent, gate open or not */
     fp_write_enabled = 1;
-    CHECK(fp_cmd_allowed(0xA4) == 0);   /* ClearApp */
+    CHECK(fp_cmd_allowed(0xA4) == 0);   /* ClearApp - firmware erase */
     CHECK(fp_cmd_allowed(0xF0) == 0);   /* fw slice */
     CHECK(fp_cmd_allowed(0xF4) == 0);   /* fw finish */
-    CHECK(fp_cmd_allowed(0x90) == 0);   /* download config */
     CHECK(fp_cmd_allowed(FP_CMD_MCU_WRITE) == 1);
     fp_write_enabled = 0;
 }
@@ -432,8 +436,97 @@ static void test_tls_config(void)
     CHECK(fp_tls_selftest(psk, 1, NULL, 0, NULL, 0) == 0);
 }
 
+
+static void test_crc32(void)
+{
+    uint8_t v[16];
+    for (int i = 0; i < 16; i++) v[i] = (uint8_t)i;
+    CHECK(fp_crc32_mpeg2(v, 16, 0xFFFFFFFFu) == 0xa97aff4dU);
+}
+
+static void test_unpack12(void)
+{
+    uint8_t in[6] = { 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC };
+    uint8_t out[FP_IMG16_BYTES];
+    memset(out, 0, sizeof(out));
+    fp_unpack12_transpose(in, 6, out);
+    /* k=0..3 map to dst = k/64 + 80*(k%64): 0,80,160,240 */
+    CHECK((out[2*0]   | (out[2*0+1]  <<8)) == 0x234);
+    CHECK((out[2*80]  | (out[2*80+1] <<8)) == 0x781);
+    CHECK((out[2*160] | (out[2*160+1]<<8)) == 0xc56);
+    CHECK((out[2*240] | (out[2*240+1]<<8)) == 0x9ab);
+}
+
+static void test_imgproc_stretch(void)
+{
+    uint8_t img16[FP_IMG16_BYTES];
+    uint8_t g8[FP_IMG_PX];
+    for (int i = 0; i < FP_IMG_PX; i++) {       /* ramp 0..4095 across pixels */
+        uint16_t v = (uint16_t)((uint32_t)i * 4095 / (FP_IMG_PX - 1));
+        img16[2*i] = (uint8_t)v; img16[2*i+1] = (uint8_t)(v >> 8);
+    }
+    fp_img16_to8(img16, FP_IMG_W, FP_IMG_H, g8);
+    CHECK(g8[0] == 0);                          /* low end -> black */
+    CHECK(g8[FP_IMG_PX - 1] == 255);            /* high end -> white */
+    CHECK(g8[FP_IMG_PX / 2] > 100 && g8[FP_IMG_PX / 2] < 160);  /* mid-ish */
+}
+
+/* Build a wire image payload: [cmd][v19][5 hdr][7680 packed][4 crc] (+0x88 by mock). */
+static uint16_t build_image_data(uint8_t *data /* >=7689 */, uint8_t *expect16)
+{
+    uint8_t packed[FP_PACKED_BYTES];
+    for (unsigned i = 0; i < FP_PACKED_BYTES; i++)
+        packed[i] = (uint8_t)(i * 31 + 7);
+    memset(data, 0, 5);                          /* 5-byte header, data[0]!=0xAA */
+    memcpy(data + 5, packed, FP_PACKED_BYTES);
+    uint32_t c = fp_crc32_mpeg2(packed, FP_PACKED_BYTES, 0xFFFFFFFFu);
+    uint8_t *crc = data + 5 + FP_PACKED_BYTES;   /* half-word big-endian store */
+    crc[0] = (uint8_t)(c >> 8); crc[1] = (uint8_t)c;
+    crc[2] = (uint8_t)(c >> 24); crc[3] = (uint8_t)(c >> 16);
+    if (expect16)
+        fp_unpack12_transpose(packed, FP_PACKED_BYTES, expect16);
+    return (uint16_t)(5 + FP_PACKED_BYTES + 4);  /* 7689 */
+}
+
+static void test_parse_image(void)
+{
+    uint8_t data[7689], p[7700], exp[FP_IMG16_BYTES], got[FP_IMG16_BYTES];
+    uint16_t dlen = build_image_data(data, exp);
+    uint16_t v19 = (uint16_t)(dlen + 1);         /* +1 trailing byte (0x88) */
+    p[0] = 0x20;                                  /* cmd0 == 2 */
+    p[1] = (uint8_t)v19; p[2] = (uint8_t)(v19 >> 8);
+    memcpy(p + 3, data, dlen);
+    p[3 + dlen] = 0x88;
+    uint16_t size = 0;
+    CHECK(fp_parse_image_payload(p, (uint16_t)(3 + v19), got, FP_IMG16_BYTES, &size) == 0);
+    CHECK(size == FP_IMG16_BYTES);
+    CHECK(memcmp(got, exp, FP_IMG16_BYTES) == 0);
+}
+
+static void test_capture_plaintext(void)
+{
+    mock_dev m; fp_io io;
+    uint8_t exp[FP_IMG16_BYTES], got[FP_IMG16_BYTES];
+    mock_init(&m); mock_attach(&m, &io);
+    /* stage the image the mock returns on SetMode Image (0x20), plaintext path */
+    uint8_t data[7689];
+    uint16_t dlen = build_image_data(data, exp);
+    m.img_payload_len = dlen;
+    memcpy(m.img_payload, data, dlen);
+    uint16_t size = 0;
+    CHECK(fp_capture_image_direct(NULL, &io, got, &size, 3000) == 0);
+    CHECK(size == FP_IMG16_BYTES);
+    CHECK(memcmp(got, exp, FP_IMG16_BYTES) == 0);
+    CHECK(mock_saw_cmd(&m, 0x20));
+}
+
 int main(void)
 {
+    test_crc32();
+    test_unpack12();
+    test_imgproc_stretch();
+    test_parse_image();
+    test_capture_plaintext();
     test_tls_b0_frame();
     test_tls_config();
     test_write_gate();

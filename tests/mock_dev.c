@@ -22,7 +22,7 @@ void mock_init(mock_dev *m)
 
 static void push_frame(mock_dev *m, uint8_t cmd, const uint8_t *data, uint16_t dlen)
 {
-    uint8_t f[1024];
+    static uint8_t f[16384];
     uint16_t paylen = (uint16_t)(dlen + 4);
     uint16_t total = (uint16_t)(paylen + 4);
     f[0] = 0xA0;
@@ -101,6 +101,15 @@ static void handle(mock_dev *m, const uint8_t *f)
         push_frame(m, 0xA2, &ok, 1);
         break;
     }
+    case 0x90: {               /* download config: ack with status 0 */
+        uint8_t ok = 0;
+        push_frame(m, 0x90, &ok, 1);
+        break;
+    }
+    case 0x20:                 /* SetMode Image: push the test image frame */
+        if (m->img_payload_len)
+            push_frame(m, 0x20, m->img_payload, m->img_payload_len);
+        break;
     case 0xE4: {
         uint32_t type = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
                         ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
