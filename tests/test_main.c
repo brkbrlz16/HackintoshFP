@@ -7,6 +7,7 @@
 #include "fp_proto.h"
 #include "fp_wb.h"
 #include "fp_probe.h"
+#include "fp_dpapi.h"
 #include "mock_dev.h"
 
 static int fails = 0, checks = 0;
@@ -86,23 +87,67 @@ static void test_wb(void)
     CHECK(fp_wb_decrypt(wb, 60, psk, &plen) == FP_WB_EBADLEN);
 }
 
-static void setup_windows_paired(mock_dev *m)
+static void put32(uint8_t *o, size_t *n, uint32_t v)
 {
-    static const uint8_t magic[20] = { 0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15,
-                                       0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97, 0xEB };
-    size_t n;
+    o[(*n)++] = (uint8_t)v; o[(*n)++] = (uint8_t)(v >> 8);
+    o[(*n)++] = (uint8_t)(v >> 16); o[(*n)++] = (uint8_t)(v >> 24);
+}
+
+/* Synthetic DPAPI blob with the documented header layout. */
+static size_t build_dpapi(uint8_t *o, uint32_t flags, const char *desc, uint32_t datalen)
+{
+    static const uint8_t prov[20] = { 0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15,
+                                      0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97, 0xEB };
+    size_t n = 0;
+    memcpy(o, prov, 20); n = 20;
+    put32(o, &n, 1);                                     /* master key version */
+    for (int i = 0; i < 16; i++) o[n++] = (uint8_t)(0x10 + i);
+    put32(o, &n, flags);
+    put32(o, &n, (uint32_t)(strlen(desc) + 1) * 2);
+    for (size_t i = 0; i <= strlen(desc); i++) { o[n++] = (uint8_t)desc[i]; o[n++] = 0; }
+    put32(o, &n, 0x6610); put32(o, &n, 256);             /* AES-256 */
+    put32(o, &n, 32); memset(o + n, 0xA1, 32); n += 32;  /* salt */
+    put32(o, &n, 0);                                     /* HMAC key */
+    put32(o, &n, 0x800E); put32(o, &n, 512);             /* SHA-512 */
+    put32(o, &n, 32); memset(o + n, 0xB2, 32); n += 32;  /* HMAC2 key */
+    put32(o, &n, datalen); memset(o + n, 0xC3, datalen); n += datalen;
+    put32(o, &n, 64); memset(o + n, 0xD4, 64); n += 64; /* signature */
+    return n;
+}
+
+static void psk_ref(uint8_t k[32])
+{
+    for (int i = 0; i < 32; i++)
+        k[i] = (uint8_t)(0x10 + i * 7);
+}
+
+/* Shaped like the real MateBook report: DPAPI seal + 8 trailing bytes,
+ * no readable key record, MCU hash present. */
+static void setup_windows_real(mock_dev *m)
+{
+    uint8_t k[32];
     mock_init(m);
     m->seal.status = 0;
-    memcpy(m->seal.data, magic, sizeof(magic));
-    for (int i = 20; i < 230; i++)
-        m->seal.data[i] = (uint8_t)(i * 13);
-    m->seal.len = 230;                          /* spans several USB packets */
+    size_t n = build_dpapi(m->seal.data, 0x1, "", 48);
+    memcpy(m->seal.data + n, "\x01\x02\x03\x04\x05\x06\x07\x08", 8);
+    m->seal.len = (uint16_t)(n + 8);
+    m->wb.status = 1;
+    m->hash.status = 0;
+    psk_ref(k);
+    fp_key_hash(k, m->hash.data);
+    m->hash.len = 32;
+}
+
+/* Reader that also returns its key record (Rockytkg-style). */
+static void setup_windows_paired(mock_dev *m)
+{
+    size_t n;
+    setup_windows_real(m);
+    m->seal.len = (uint16_t)(build_dpapi(m->seal.data, 0x1, "Goodix seal", 150) + 8);
     m->wb.status = 0;
     unhex(WB_VECTOR, m->wb.data, &n);
     m->wb.len = (uint16_t)n;
-    m->hash.status = 0;
     fp_sha256(m->wb.data, m->wb.len, m->hash.data);
-    m->hash.len = 32;
 }
 
 static int only_allowed(const mock_dev *m)
@@ -113,11 +158,20 @@ static int only_allowed(const mock_dev *m)
     return 1;
 }
 
+static int run_opts(mock_dev *m, const fp_probe_opts *o, fp_probe_result *res, char **text)
+{
+    fp_io io; size_t sz = 0; FILE *out = open_memstream(text, &sz);
+    mock_attach(m, &io);
+    int r = fp_probe_run(&io, NULL, o, out, res);
+    fclose(out);
+    return r;
+}
+
 static int run(mock_dev *m, fp_probe_result *res, char **text)
 {
     fp_io io; size_t sz = 0; FILE *out = open_memstream(text, &sz);
     mock_attach(m, &io);
-    int r = fp_probe_run(&io, NULL, out, res);
+    int r = fp_probe_run(&io, NULL, NULL, out, res);
     fclose(out);
     return r;
 }
@@ -132,7 +186,7 @@ static void test_probe_windows_paired(void)
     CHECK(res.mcu_state_ok);
     CHECK(res.chip_ok && res.chipid == 0x2504 && !res.sensor_reset_used);
     CHECK(res.otp_ok && res.otp_len == 64 && res.otp[0] == 0x40);
-    CHECK(res.seal == FP_SEAL_DPAPI && res.seal_len == 230);
+    CHECK(res.seal == FP_SEAL_DPAPI && res.dpapi_ok && strcmp(res.dpapi.description, "Goodix seal") == 0);
     CHECK(res.wb_status == 0 && res.wb_len == 102 && res.wb_decrypt == FP_WB_OK);
     CHECK(memcmp(res.psk_fpr, PSK_FPR, 8) == 0);
     CHECK(res.hash_status == 0 && res.hash_match);
@@ -213,8 +267,87 @@ static void test_probe_silent(void)
     free(txt);
 }
 
+static void test_dpapi_parse(void)
+{
+    uint8_t b[600];
+    fp_dpapi_info d;
+    char g[37];
+    size_t n = build_dpapi(b + 3, 0x5, "Goodix", 48);
+    memset(b, 0xEE, 3);
+    CHECK(fp_dpapi_parse(b, n + 3 + 8, &d) == 0);
+    CHECK(d.offset == 3 && d.blob_len == n && d.trailing == 8);
+    CHECK(d.flags == 0x5 && (d.flags & FP_DPAPI_LOCAL_MACHINE));
+    CHECK(strcmp(d.description, "Goodix") == 0);
+    CHECK(d.alg_crypt == 0x6610 && d.alg_hash == 0x800E && d.data_len == 48 && d.sign_len == 64);
+    fp_dpapi_guid_str(d.mk_guid, g);
+    CHECK(strcmp(g, "13121110-1514-1716-1819-1a1b1c1d1e1f") == 0);
+    CHECK(fp_dpapi_parse(b, n + 3 - 10, &d) == -2);   /* truncated */
+    memset(b, 0, sizeof(b));
+    CHECK(fp_dpapi_parse(b, 300, &d) == -1);          /* not DPAPI */
+}
+
+static void test_probe_real_shape(void)
+{
+    mock_dev m; fp_probe_result res; char *txt = NULL;
+    setup_windows_real(&m);
+    CHECK(run(&m, &res, &txt) == 0);
+    CHECK(res.seal == FP_SEAL_DPAPI && res.dpapi_ok && res.dpapi.trailing == 8);
+    CHECK(res.seal_len == m.seal.len && memcmp(res.seal_raw, m.seal.data, m.seal.len) == 0);
+    CHECK(res.wb_status == 1 && res.hash_status == 0 && !res.hash_match);
+    CHECK(res.key_check == FP_KEYCHK_NOT_RUN);
+    CHECK(strstr(txt, "does NOT match") == NULL);       /* the 0.1 wording bug */
+    CHECK(strstr(txt, "one Windows account") != NULL);
+    CHECK(strstr(txt, "likely the DPAPI entropy") != NULL);
+    CHECK(strstr(txt, "Only Windows can unseal it") != NULL);
+    CHECK(only_allowed(&m));
+    if (getenv("SHOW_REPORT"))
+        fputs(txt, stdout);
+    free(txt);
+}
+
+static void test_probe_check_key(void)
+{
+    mock_dev m; fp_probe_result res; char *txt = NULL;
+    uint8_t k[32];
+    fp_probe_opts o = { k };
+    int before;
+
+    setup_windows_real(&m);
+    psk_ref(k);
+    CHECK(run_opts(&m, &o, &res, &txt) == 0);
+    CHECK(res.key_check == FP_KEYCHK_MATCH);
+    CHECK(strstr(txt, "MATCH - this is the key the reader uses") != NULL);
+    CHECK(only_allowed(&m));
+    free(txt);
+
+    setup_windows_real(&m);
+    k[5] ^= 1;
+    CHECK(run_opts(&m, &o, &res, &txt) == 0);
+    CHECK(res.key_check == FP_KEYCHK_MISMATCH);
+    free(txt);
+
+    setup_windows_real(&m);
+    m.hash.status = 1;
+    CHECK(run_opts(&m, &o, &res, &txt) == 0);
+    CHECK(res.key_check == FP_KEYCHK_NO_HASH);
+    free(txt);
+
+    /* the check adds no USB traffic */
+    setup_windows_real(&m);
+    CHECK(run(&m, &res, &txt) == 0);
+    before = m.ncmds;
+    free(txt);
+    setup_windows_real(&m);
+    CHECK(run_opts(&m, &o, &res, &txt) == 0);
+    CHECK(m.ncmds == before);
+    free(txt);
+}
+
 int main(void)
 {
+    test_dpapi_parse();
+    test_probe_real_shape();
+    test_probe_check_key();
     test_frames();
     test_allowlist();
     test_wb();

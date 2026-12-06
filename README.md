@@ -7,8 +7,9 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 
 | Milestone | State |
 |---|---|
-| 0. Read-only probe (`fpprobe`): firmware, chip ID, OTP, pairing records | **this build** |
-| 1. TLS session with the reader, using the existing pairing if it can be read | next |
+| 0. Read-only probe (`fpprobe`): firmware, chip ID, OTP, pairing records | done (0.1) |
+| 0b. Probe 0.2: decode the Windows DPAPI seal, save it, check a recovered key | **this build** |
+| 1. Windows step: unseal the pairing key; then a TLS session with it | next |
 | 2. Finger detection and image capture (80x64) | |
 | 3. Enrollment and matching | |
 | 4. Lock screen, admin dialogs, `sudo`; settings pane | |
@@ -22,7 +23,13 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
   1.1.125.12 carries this exact image), SPI sensor "ChicagoHS" 80x64.
 - Commands in plain A0 frames; images over TLS 1.2 PSK
   (`TLS-PSK-WITH-AES-128-GCM-SHA256`), with the host as the TLS server.
-- The PSK is stored on the reader inside a "white-box" AES-256-GCM envelope.
+- The PSK is stored on the reader inside a "white-box" AES-256-GCM envelope,
+  which the reader does not hand back. The Windows driver also stores a
+  DPAPI-sealed copy on the reader (record 0xBB010002) and unseals it at start.
+  The reader reports SHA-256 of the envelope (0xBB020003), so a recovered key
+  can be checked without TLS or any write.
+- Fingerprints are not stored on the reader: it only sends images. Each OS
+  keeps its own enrolled fingers.
 
 ## Building
 
@@ -35,8 +42,9 @@ Locally on a Mac: `brew install libusb openssl@3 && make && make test`.
 `make test` runs the protocol code against a simulated reader: frame
 encoding against captured frames, the read-only allowlist, the key envelope
 against an independent Python implementation, and every probe outcome
-(Windows-paired, never paired, Linux-paired, damaged key, bootloader mode,
-silent reader).
+(shaped like the real reader, Windows-paired, never paired, Linux-paired,
+damaged key, bootloader mode, silent reader), the DPAPI header parser and
+the key check.
 
 Running it: see [docs/RUNNING.md](docs/RUNNING.md).
 

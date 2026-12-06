@@ -21,10 +21,22 @@ xattr -dr com.apple.quarantine .
 ## 2. Run
 
 ```sh
-./fpprobe | tee ~/Desktop/fpprobe-report.txt
+./fpprobe --save-seal ~/Desktop/goodix-seal.bin | tee ~/Desktop/fpprobe-report.txt
 ```
 
 It takes a few seconds. Send `fpprobe-report.txt` from your Desktop.
+
+`goodix-seal.bin` is the reader's sealed pairing record. Keep it for the
+Windows step: only your Windows install can open it, so it is harmless
+anywhere else.
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `-v` | print every USB frame to stderr |
+| `--save-seal FILE` | save the sealed pairing record (Windows DPAPI blob) to FILE |
+| `--check-key FILE` | FILE holds a recovered pairing key (32 raw bytes or 64 hex digits). Reports whether the reader uses it. Pure computation: nothing extra is sent to the reader |
 
 ## If something goes wrong
 

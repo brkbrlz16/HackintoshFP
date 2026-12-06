@@ -13,11 +13,8 @@
 #include <sys/time.h>
 #include "fp_probe.h"
 #include "fp_wb.h"
+#include "fp_dpapi.h"
 
-static const uint8_t DPAPI_MAGIC[20] = {
-    0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15,
-    0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97, 0xEB
-};
 
 static void sleep_ms(fp_io *io, int ms)
 {
@@ -92,16 +89,18 @@ static void classify_seal(fp_io *io, fp_probe_result *res)
                    ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
     const uint8_t *p = buf + 8;
     uint32_t avail = (uint32_t)(bl - 8);
+    if (avail > sizeof(buf) - 8)
+        avail = sizeof(buf) - 8;
     if (len > avail)
         len = avail;
     res->seal_len = len;
+    memcpy(res->seal_raw, p, len);       /* len <= 1016 < sizeof(seal_raw) */
 
     res->seal = FP_SEAL_OTHER;
-    for (uint32_t off = 0; off + sizeof(DPAPI_MAGIC) <= len && off < 16; off++) {
-        if (memcmp(p + off, DPAPI_MAGIC, sizeof(DPAPI_MAGIC)) == 0) {
-            res->seal = FP_SEAL_DPAPI;
-            return;
-        }
+    if (fp_dpapi_parse(p, len, &res->dpapi) == 0) {
+        res->dpapi_ok = 1;
+        res->seal = FP_SEAL_DPAPI;
+        return;
     }
     if (len >= 64) {
         int filler = 1;
@@ -172,12 +171,49 @@ static void read_hash(fp_io *io, fp_probe_result *res, const uint8_t *wb, uint32
         res->hash_status = st == 1 ? 1 : -st;
         return;
     }
+    if (bl < 40) {
+        res->hash_status = -101;            /* too short */
+        return;
+    }
     res->hash_status = 0;
-    if (bl >= 40 && wb_len) {
+    memcpy(res->mcu_hash, buf + 8, 32);
+    if (wb_len) {
         uint8_t h[32];
-        if (fp_sha256(wb, wb_len, h) == 0 && memcmp(h, buf + 8, 32) == 0)
+        if (fp_sha256(wb, wb_len, h) == 0 && memcmp(h, res->mcu_hash, 32) == 0)
             res->hash_match = 1;
     }
+}
+
+int fp_key_hash(const uint8_t psk[32], uint8_t out[32])
+{
+    uint8_t wb[FP_WB_LEN_PSK32];
+    uint32_t wl = 0;
+    int r = fp_wb_encrypt(psk, 32, wb, &wl);
+    if (r == FP_WB_OK)
+        r = fp_sha256(wb, wl, out);
+    memset(wb, 0, sizeof(wb));
+    return r;
+}
+
+static void print_dpapi(FILE *out, const fp_dpapi_info *d)
+{
+    char g[37];
+    fp_dpapi_guid_str(d->mk_guid, g);
+    fprintf(out, "    scope       : %s\n", (d->flags & FP_DPAPI_LOCAL_MACHINE)
+            ? "the whole Windows install (LOCAL_MACHINE)"
+            : "one Windows account (most likely the driver's service account)");
+    fprintf(out, "    flags       : 0x%08X%s%s%s\n", d->flags,
+            (d->flags & FP_DPAPI_LOCAL_MACHINE) ? " LOCAL_MACHINE" : "",
+            (d->flags & FP_DPAPI_UI_FORBIDDEN) ? " UI_FORBIDDEN" : "",
+            (d->flags & FP_DPAPI_SYSTEM) ? " SYSTEM" : "");
+    fprintf(out, "    description : \"%s\"\n", d->description);
+    fprintf(out, "    master key  : {%s} (version %u)\n", g, d->mk_version);
+    fprintf(out, "    algorithms  : %s / %s, salt %u B, data %u B, signature %u B\n",
+            fp_dpapi_alg_name(d->alg_crypt), fp_dpapi_alg_name(d->alg_hash),
+            d->salt_len, d->data_len, d->sign_len);
+    fprintf(out, "    layout      : blob %zu B at offset %zu, %zu B after it%s\n",
+            d->blob_len, d->offset, d->trailing,
+            d->trailing == 8 ? " (likely the DPAPI entropy)" : "");
 }
 
 static const char *seal_text(enum fp_seal_kind k)
@@ -204,13 +240,15 @@ static const char *wb_text(int r)
     }
 }
 
-int fp_probe_run(fp_io *io, fp_reset_fn usb_reset, FILE *out, fp_probe_result *res)
+int fp_probe_run(fp_io *io, fp_reset_fn usb_reset, const fp_probe_opts *opts,
+                 FILE *out, fp_probe_result *res)
 {
     uint8_t ver[64];
     int r = -1;
 
     memset(res, 0, sizeof(*res));
     res->wb_decrypt = 1;
+    res->key_check = FP_KEYCHK_NOT_RUN;
 
     /* 1. Firmware version (NOP + 0xA8), with one USB port reset as fallback */
     for (int pass = 0; pass < 2 && r != 0; pass++) {
@@ -336,6 +374,8 @@ int fp_probe_run(fp_io *io, fp_reset_fn usb_reset, FILE *out, fp_probe_result *r
         if (res->seal_len)
             fprintf(out, " [%u B]", res->seal_len);
         fprintf(out, "\n");
+        if (res->dpapi_ok)
+            print_dpapi(out, &res->dpapi);
         if (res->wb_status == 0) {
             fprintf(out, "  key record    : present [%u B]\n", res->wb_len);
             fprintf(out, "  key decrypt   : %s\n", wb_text(res->wb_decrypt));
@@ -346,18 +386,44 @@ int fp_probe_run(fp_io *io, fp_reset_fn usb_reset, FILE *out, fp_probe_result *r
                 fprintf(out, " (SHA-256 prefix; the key itself is not shown)\n");
             }
         } else if (res->wb_status == 1) {
-            fprintf(out, "  key record    : none\n");
+            fprintf(out, "  key record    : none (the reader does not hand back the encrypted key)\n");
         } else {
             fprintf(out, "  key record    : read failed (%d)\n", res->wb_status);
         }
-        if (res->hash_status == 0)
-            fprintf(out, "  MCU key hash  : %s\n", res->hash_match
-                    ? "matches the key record (the reader uses this key)"
-                    : "does NOT match the key record");
-        else if (res->hash_status == 1)
+        if (res->hash_status == 0) {
+            fprintf(out, "  MCU key hash  : ");
+            for (int i = 0; i < 8; i++)
+                fprintf(out, "%02x", res->mcu_hash[i]);
+            fprintf(out, "... (identifies the key the reader uses)\n");
+            if (res->wb_status == 0)
+                fprintf(out, "                  %s the key record\n",
+                        res->hash_match ? "matches" : "does NOT match");
+        } else if (res->hash_status == 1) {
             fprintf(out, "  MCU key hash  : none\n");
-        else
+        } else {
             fprintf(out, "  MCU key hash  : read failed (%d)\n", res->hash_status);
+        }
+
+        /* Optional: check a recovered key against the reader, computation only */
+        if (opts && opts->check_key) {
+            uint8_t h[32];
+            if (res->hash_status != 0)
+                res->key_check = FP_KEYCHK_NO_HASH;
+            else if (fp_key_hash(opts->check_key, h) != 0)
+                res->key_check = FP_KEYCHK_ERROR;
+            else
+                res->key_check = memcmp(h, res->mcu_hash, 32) == 0
+                                 ? FP_KEYCHK_MATCH : FP_KEYCHK_MISMATCH;
+            fprintf(out, "  key check     : %s\n",
+                    res->key_check == FP_KEYCHK_MATCH ?
+                        "MATCH - this is the key the reader uses" :
+                    res->key_check == FP_KEYCHK_MISMATCH ?
+                        "NO MATCH - wrong key, or Windows builds the envelope differently\n"
+                        "                  (then a TLS test, also read-only, decides)" :
+                    res->key_check == FP_KEYCHK_NO_HASH ?
+                        "not possible: the reader gave no key hash" :
+                        "error while computing the envelope");
+        }
     }
 
     /* 6. Summary */
@@ -370,12 +436,18 @@ int fp_probe_run(fp_io *io, fp_reset_fn usb_reset, FILE *out, fp_probe_result *r
         fprintf(out, "  - Firmware is not one the Linux drivers were tested with.\n");
     if (res->chip_ok && (res->chipid == 0x2503 || res->chipid == 0x2504))
         fprintf(out, "  - Sensor is ChicagoHS 80x64, as both Linux drivers expect.\n");
-    if (res->wb_decrypt == FP_WB_OK && res->hash_match)
+    if (res->key_check == FP_KEYCHK_MATCH)
+        fprintf(out, "  - The recovered key is the one the reader uses: macOS can share\n"
+                     "    the Windows pairing without writing anything.\n");
+    else if (res->wb_decrypt == FP_WB_OK && res->hash_match)
         fprintf(out, "  - The pairing key can be recovered WITHOUT writing anything.\n"
                      "    macOS can share the Windows pairing; Windows Hello stays untouched.\n");
     else if (res->wb_status == 0)
         fprintf(out, "  - The pairing key could not be recovered read-only;\n"
                      "    macOS will need its own pairing later (to be discussed first).\n");
+    else if (res->seal == FP_SEAL_DPAPI && res->hash_status == 0)
+        fprintf(out, "  - The reader holds the Windows pairing key. Only Windows can unseal it\n"
+                     "    (DPAPI); a recovered key can be checked here with --check-key.\n");
     fprintf(out, "  - Nothing was written to the reader.\n");
     return 0;
 }

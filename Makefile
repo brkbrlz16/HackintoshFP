@@ -9,7 +9,7 @@ CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Isrc
 BUILD  := build
 
-CORE_SRC  := src/fp_proto.c src/fp_wb.c src/fp_probe.c
+CORE_SRC  := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c
 PROBE_SRC := $(CORE_SRC) src/fp_usb.c src/fpprobe.c
 TEST_SRC  := $(CORE_SRC) tests/mock_dev.c tests/test_main.c
 HEADERS   := $(wildcard src/*.h tests/*.h)
