@@ -14,27 +14,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: brew install pkg-config libusb openssl@3 opencv dylibbundler
-
-      - name: Configure dependency paths
-        run: |
-          echo "$(brew --prefix pkg-config)/bin" >> "$GITHUB_PATH"
-
-          OPENCV_PREFIX="$(brew --prefix opencv)"
-          OPENCV_PKGCONFIG="$OPENCV_PREFIX/lib/pkgconfig"
-
-          if ! test -f "$OPENCV_PKGCONFIG/opencv4.pc"; then
-            OPENCV_PKGCONFIG="$OPENCV_PREFIX/lib64/pkgconfig"
-          fi
-
-          echo "PKG_CONFIG_PATH=$(brew --prefix libusb)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$OPENCV_PKGCONFIG" >> "$GITHUB_ENV"
-          echo "PATH=$(brew --prefix libusb)/bin:$(brew --prefix openssl@3)/bin:$PATH" >> "$GITHUB_ENV"
-
-      - name: Verify OpenCV pkg-config
-        run: |
-          find "$(brew --prefix opencv)" -name opencv4.pc -print
-          pkg-config --modversion opencv4
-          pkg-config --cflags --libs opencv4
+        run: brew install libusb openssl@3 opencv dylibbundler
 
       - name: Build fpprobe + fppair (self-contained)
         run: make
@@ -53,13 +33,13 @@ jobs:
           ./build/fpprobe --version
           ./build/fppair --version
 
-      - name: Verify OpenCV package
+      - name: OpenCV layout (diagnostic)
         run: |
-          prefix="$(brew --prefix opencv)"
-          echo "prefix: $prefix"
-          echo "-- opencv pkg-config --"
-          pkg-config --modversion opencv4
-          pkg-config --cflags --libs opencv4
+          echo "prefix: $(brew --prefix opencv 2>/dev/null)"
+          echo "-- opencv.hpp --"; find -L "$(brew --prefix opencv)" -name opencv.hpp 2>/dev/null | head
+          echo "-- mat.hpp --";    find -L "$(brew --prefix opencv)" -name mat.hpp 2>/dev/null | head
+          echo "-- libs --";       find -L "$(brew --prefix opencv)/lib" -name 'libopencv_core*' 2>/dev/null | head
+          echo "-- make vars --";  make -p 2>/dev/null | grep -E '^OPENCV_(INCROOT|CFLAGS|LIBS|LIBDIR) ' || true
 
       - name: Build fpmatch (OpenCV)
         run: make fpmatch
