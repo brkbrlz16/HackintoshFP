@@ -1,7 +1,7 @@
-# HackintoshFP - fpprobe (read-only probe for the Goodix 27c6:5125)
+# HackintoshFP - tools for the Goodix 27c6:5125 reader
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-#   make        build build/fpprobe
+#   make        build build/fpprobe (read-only) and build/fppair (pairing)
 #   make test   build and run the tests against a simulated reader
 #   make clean
 
@@ -11,7 +11,8 @@ BUILD  := build
 
 CORE_SRC  := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c
 PROBE_SRC := $(CORE_SRC) src/fp_usb.c src/fpprobe.c
-TEST_SRC  := $(CORE_SRC) tests/mock_dev.c tests/test_main.c
+PAIR_SRC  := $(CORE_SRC) src/fp_pair.c src/fp_usb.c src/fppair.c
+TEST_SRC  := $(CORE_SRC) src/fp_pair.c tests/mock_dev.c tests/test_main.c
 HEADERS   := $(wildcard src/*.h tests/*.h)
 
 UNAME := $(shell uname -s)
@@ -35,10 +36,14 @@ endif
 
 .PHONY: all test clean
 
-all: $(BUILD)/fpprobe
+all: $(BUILD)/fpprobe $(BUILD)/fppair
 
 $(BUILD)/fpprobe: $(PROBE_SRC) $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) -o $@ $(PROBE_SRC) $(PROBE_LIBS)
+	$(SIGN) $@
+
+$(BUILD)/fppair: $(PAIR_SRC) $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) -o $@ $(PAIR_SRC) $(PROBE_LIBS)
 	$(SIGN) $@
 
 $(BUILD)/fptests: $(TEST_SRC) $(HEADERS) | $(BUILD)

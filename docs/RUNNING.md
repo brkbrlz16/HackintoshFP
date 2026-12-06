@@ -1,50 +1,86 @@
-# Running fpprobe
+# Running the tools
 
-fpprobe only **reads** from the fingerprint reader: firmware version, chip ID,
-factory calibration (OTP) and the pairing records. It cannot erase, flash,
-pair or change anything. Commands outside a fixed read-only list are refused
-before they reach USB. Windows Hello is not affected.
+Two programs:
+
+- **fpprobe** - read-only. Reports firmware, chip ID, calibration and the
+  pairing records. Cannot erase, flash, pair or change anything.
+- **fppair** - gives macOS its own pairing key. It writes **one** thing, the
+  reader's key slot, and only when you pass `--write`. It can never erase,
+  flash or change firmware/calibration (those commands are refused in code).
+
+Both refuse any command outside their allowed set before it reaches USB.
 
 ## 1. Unpack
 
-GitHub wraps the download in a zip. Inside is `fpprobe-macos-x86_64.tar.gz`
-(a tar keeps the program executable). In Terminal:
+GitHub wraps the download in a zip. Inside is `hackintoshfp-macos-x86_64.tar.gz`
+(a tar keeps the programs executable). In Terminal:
 
 ```sh
 cd ~/Downloads
-unzip fpprobe-macos-x86_64.zip     # skip if Safari already unzipped it
-mkdir -p fpprobe && tar -xzf fpprobe-macos-x86_64.tar.gz -C fpprobe
-cd fpprobe
+unzip hackintoshfp-macos-x86_64.zip     # skip if Safari already unzipped it
+mkdir -p hackintoshfp && tar -xzf hackintoshfp-macos-x86_64.tar.gz -C hackintoshfp
+cd hackintoshfp
 xattr -dr com.apple.quarantine .
 ```
 
-## 2. Run
+## 2. fpprobe (read-only, safe to run any time)
 
 ```sh
-./fpprobe --save-seal ~/Desktop/goodix-seal.bin | tee ~/Desktop/fpprobe-report.txt
+./fpprobe | tee ~/Desktop/fpprobe-report.txt
 ```
-
-It takes a few seconds. Send `fpprobe-report.txt` from your Desktop.
-
-`goodix-seal.bin` is the reader's sealed pairing record. Keep it for the
-Windows step: only your Windows install can open it, so it is harmless
-anywhere else.
-
-## Options
 
 | Option | What it does |
 |---|---|
 | `-v` | print every USB frame to stderr |
-| `--save-seal FILE` | save the sealed pairing record (Windows DPAPI blob) to FILE |
-| `--check-key FILE` | FILE holds a recovered pairing key (32 raw bytes or 64 hex digits). Reports whether the reader uses it. Pure computation: nothing extra is sent to the reader |
+| `--save-seal FILE` | save the sealed pairing record to FILE |
+| `--check-key FILE` | report whether the reader uses the key in FILE (computation only) |
+
+## 3. fppair (writes the pairing key)
+
+Dry run first - it changes nothing and shows exactly what a write would do:
+
+```sh
+sudo ./fppair
+```
+
+When you are ready to give macOS its own pairing:
+
+```sh
+sudo ./fppair --write | tee ~/Desktop/fppair-write.txt
+```
+
+This generates a key, writes it to the reader's key slot, confirms the reader
+accepted it (via the reader's own key hash), and stores the key on the Mac
+(root only). It saves a read-only snapshot next to your home folder first.
+**After this, Windows Hello will re-pair the reader the next time you use
+Windows.** Firmware and calibration are untouched; nothing is erased or flashed.
+
+Then test coexistence on your hardware:
+
+1. Boot Windows, sign in with Windows Hello (it re-pairs itself).
+2. Boot back to macOS and run:
+   ```sh
+   sudo ./fppair --check
+   ```
+   - **MATCH**: clean coexistence - each OS keeps its own pairing.
+   - **NO MATCH**: Windows took the reader; `sudo ./fppair --write` takes it back.
+
+| Option | What it does |
+|---|---|
+| (none) | dry run: snapshot + explain, write nothing |
+| `--write` | generate, write and verify the macOS pairing key |
+| `--check` | is the macOS key still the one the reader uses? |
+| `--backup FILE` | save a read-only snapshot and stop |
+| `-v` | print USB frames (key material redacted) |
 
 ## If something goes wrong
 
 | Message | Try |
 |---|---|
-| "could not open it" / "try again with sudo" | `sudo ./fpprobe \| tee ~/Desktop/fpprobe-report.txt` |
-| "did not answer GetEvkVersion" | `./fpprobe -v 2> ~/Desktop/fpprobe-debug.txt \| tee ~/Desktop/fpprobe-report.txt` and send both files |
-| "no Goodix ... reader found" | check `ioreg -p IOUSB` still lists "Goodix Fingerprint Device" |
+| "could not open it" / "try again with sudo" | run the same command with `sudo` |
+| "did not answer GetEvkVersion" | `./fpprobe -v 2> ~/Desktop/fpprobe-debug.txt \| tee ~/Desktop/fpprobe-report.txt` and send both |
+| fppair "did not confirm the new key" | boot Windows once to re-pair (restores Windows Hello), then send the output |
 
-`-v` prints every USB frame. Replies that carry pairing data are cut to their
-header, so the debug file is safe to share.
+If a write ever leaves the reader unusable on both sides, booting Windows once
+lets its Goodix driver re-pair the reader from scratch. The firmware is never
+touched by these tools.

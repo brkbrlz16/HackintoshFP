@@ -1,0 +1,274 @@
+/* fppair.c - give macOS its own pairing with the Goodix 27c6:5125 (option 2)
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Usage:
+ *   fppair                 dry run: snapshot the reader, say what a write would do
+ *   fppair --write         generate a new key, write it, verify, store it
+ *   fppair --check         is our stored key still the one the reader uses?
+ *   fppair --backup FILE   write a read-only snapshot and stop
+ *   fppair -v              hex-dump USB frames (key material redacted)
+ *
+ * Safeguards:
+ *   - Nothing is written without --write.
+ *   - Firmware / erase / config commands can never be sent (fp_cmd_allowed).
+ *   - A read-only snapshot is saved before any write.
+ *   - After writing, the key is confirmed against the reader's own hash; the
+ *     plaintext key never leaves this machine and is stored root-readable only.
+ *   - Only the pairing-key slot is touched. Firmware and calibration are not.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include "fp_proto.h"
+#include "fp_probe.h"
+#include "fp_pair.h"
+#include "fp_wb.h"
+#include "fp_usb.h"
+
+#define FPPAIR_VERSION "0.3.0"
+
+static const char *key_path(void)
+{
+    static char p[512];
+    if (geteuid() == 0) {
+        mkdir("/usr/local/hack-touchid", 0755);
+        snprintf(p, sizeof(p), "/usr/local/hack-touchid/psk.bin");
+    } else {
+        const char *home = getenv("HOME");
+        snprintf(p, sizeof(p), "%s/.config/hack-touchid-psk.bin", home ? home : "/tmp");
+    }
+    return p;
+}
+
+static int load_key(uint8_t key[32])
+{
+    int fd = open(key_path(), O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, key, 32);
+    close(fd);
+    return n == 32 ? 0 : -1;
+}
+
+static int save_key(const uint8_t key[32])
+{
+    const char *p = key_path();
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        perror(p);
+        return -1;
+    }
+    ssize_t n = write(fd, key, 32);
+    close(fd);
+    if (n != 32)
+        return -1;
+    chmod(p, 0600);
+    return 0;
+}
+
+static int snapshot(fp_io *io, const char *path)
+{
+    fp_probe_result res;
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        perror(path);
+        return -1;
+    }
+    /* read-only: fp_write_enabled stays 0 for the probe */
+    int saved = fp_write_enabled;
+    fp_write_enabled = 0;
+    int r = fp_probe_run(io, NULL, NULL, f, &res);
+    fp_write_enabled = saved;
+    fclose(f);
+    printf("snapshot  : saved the reader's current read-only state to %s\n", path);
+    return r;
+}
+
+/* Read the reader's current key hash (identifies the installed key). */
+static int read_mcu_hash(fp_io *io, uint8_t hash[32], int *present)
+{
+    uint8_t buf[256];
+    uint16_t bl = sizeof(buf);
+    int st = -1;
+    *present = 0;
+    int r = fp_mcu_read(io, FP_DT_PSK_HASH, buf, &bl, &st);
+    if (r < 0)
+        return r;
+    if (st != 0)
+        return 0;                 /* no hash yet */
+    if (bl < 40)
+        return -2;
+    memcpy(hash, buf + 8, 32);
+    *present = 1;
+    return 0;
+}
+
+static int verify_key(fp_io *io, const uint8_t psk[32], int *match)
+{
+    uint8_t want[32], got[32];
+    int present = 0;
+    *match = 0;
+    if (fp_key_hash(psk, want) != 0)
+        return -1;
+    int r = read_mcu_hash(io, got, &present);
+    if (r < 0 || !present)
+        return r < 0 ? r : -2;
+    *match = memcmp(want, got, 32) == 0;
+    return 0;
+}
+
+static void fpr8(const uint8_t *b, char out[17])
+{
+    for (int i = 0; i < 8; i++)
+        sprintf(out + 2 * i, "%02x", b[i]);
+}
+
+int main(int argc, char **argv)
+{
+    fp_io io;
+    char desc[128] = "";
+    char backup[512];
+    int do_write = 0, do_check = 0;
+    const char *backup_only = NULL;
+    struct utsname un;
+    time_t now = time(NULL);
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-v")) fp_verbose = 1;
+        else if (!strcmp(argv[i], "--write")) do_write = 1;
+        else if (!strcmp(argv[i], "--check")) do_check = 1;
+        else if (!strcmp(argv[i], "--backup") && i + 1 < argc) backup_only = argv[++i];
+        else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--version")) {
+            printf("fppair %s\n", FPPAIR_VERSION); return 0;
+        } else {
+            fprintf(stderr, "usage: %s [--write | --check | --backup FILE] [-v]\n", argv[0]);
+            return 2;
+        }
+    }
+
+    printf("fppair %s - macOS pairing for Goodix 27c6:5125\n", FPPAIR_VERSION);
+    if (uname(&un) == 0)
+        printf("host: %s %s %s\n", un.sysname, un.release, un.machine);
+    printf("time: %s", ctime(&now));
+
+    memset(&io, 0, sizeof(io));
+    int r = fp_usb_open(&io, desc, sizeof(desc));
+    if (r == -2) { printf("\nRESULT: no Goodix 27c6:5125/5135 reader found.\n"); return 1; }
+    if (r < 0)   { printf("\nRESULT: found the reader but could not open it (%d). Try: sudo %s\n", r, argv[0]); return 1; }
+    printf("usb : %s\n\n", desc);
+
+    /* --backup: snapshot and stop */
+    if (backup_only) {
+        r = snapshot(&io, backup_only);
+        fp_usb_close(&io);
+        return r == 0 ? 0 : 1;
+    }
+
+    /* --check: compare our stored key to the reader's current key */
+    if (do_check) {
+        uint8_t psk[32];
+        if (load_key(psk) != 0) {
+            printf("RESULT: no stored macOS key yet (run with --write first).\n");
+            fp_usb_close(&io); return 1;
+        }
+        int match = 0;
+        r = verify_key(&io, psk, &match);
+        memset(psk, 0, sizeof(psk));
+        fp_usb_close(&io);
+        if (r < 0) { printf("RESULT: could not read the reader's key hash (%d).\n", r); return 1; }
+        if (match) {
+            printf("RESULT: MATCH - the reader still uses the macOS key. Nothing re-paired it.\n");
+            return 0;
+        }
+        printf("RESULT: NO MATCH - the reader's key changed (Windows likely re-paired).\n"
+               "Re-run with --write to take the reader back for macOS.\n");
+        return 2;
+    }
+
+    /* Both dry-run and --write start with a read-only snapshot. */
+    snprintf(backup, sizeof(backup), "%s/fppair-backup-%ld.txt",
+             getenv("HOME") ? getenv("HOME") : ".", (long)now);
+    snapshot(&io, backup);
+
+    if (!do_write) {
+        printf("\nDRY RUN - nothing was written.\n"
+               "A --write run will:\n"
+               "  - generate a new 32-byte pairing key on this Mac,\n"
+               "  - write it to the reader's key slot (record 0xBB010003),\n"
+               "  - confirm the reader accepted it (via its own key hash),\n"
+               "  - store the key on this Mac, readable by root only.\n"
+               "It does NOT touch firmware or calibration, and cannot erase or flash.\n"
+               "After it, Windows Hello will re-pair the reader the next time you use it\n"
+               "there. Re-run with --write when you are ready:\n    sudo %s --write\n", argv[0]);
+        fp_usb_close(&io);
+        return 0;
+    }
+
+    /* --write: generate, write, verify */
+    uint8_t psk[32];
+    if (getentropy(psk, sizeof(psk)) != 0) {
+        printf("RESULT: could not get random bytes for the key.\n");
+        fp_usb_close(&io); return 1;
+    }
+
+    /* Record the current key hash for the backup trail (before overwriting). */
+    uint8_t oldhash[32]; int oldpresent = 0;
+    if (read_mcu_hash(&io, oldhash, &oldpresent) == 0 && oldpresent) {
+        char h[17]; fpr8(oldhash, h);
+        printf("current key hash (being replaced): %s...\n", h);
+    }
+
+    uint8_t tlv[FP_PAIR_TLV_MAX];
+    int tlvlen = fp_pair_build_tlv(psk, tlv, sizeof(tlv));
+    if (tlvlen < 0) {
+        printf("RESULT: could not build the pairing record (%d).\n", tlvlen);
+        memset(psk, 0, sizeof(psk)); fp_usb_close(&io); return 1;
+    }
+
+    fp_write_enabled = 1;                 /* open the gate only now */
+    r = fp_mcu_write(&io, tlv, (uint16_t)tlvlen);
+    fp_write_enabled = 0;                 /* close it again immediately */
+    memset(tlv, 0, sizeof(tlv));
+
+    if (r != 0) {
+        printf("\nRESULT: the write did not complete (%d).\n"
+               "The reader's firmware and calibration are untouched. Boot Windows once\n"
+               "to let its driver re-pair the reader, then everything is back to normal.\n", r);
+        memset(psk, 0, sizeof(psk)); fp_usb_close(&io); return 1;
+    }
+
+    int match = 0;
+    r = verify_key(&io, psk, &match);
+    if (r == 0 && match) {
+        if (save_key(psk) == 0) {
+            char h[17]; uint8_t kh[32]; fp_key_hash(psk, kh); fpr8(kh, h);
+            printf("\nRESULT: paired. The reader now uses the macOS key (hash %s...).\n"
+                   "Key stored at %s (root only). Snapshot: %s\n\n"
+                   "Next, confirm coexistence on your hardware:\n"
+                   "  1. Boot Windows and sign in with Windows Hello (it will re-pair).\n"
+                   "  2. Boot back to macOS and run:  sudo %s --check\n"
+                   "     MATCH   = clean coexistence, both OSes keep their own pairing.\n"
+                   "     NO MATCH = Windows took the reader; --write takes it back.\n",
+                   h, key_path(), backup, argv[0]);
+        } else {
+            printf("\nRESULT: the reader was paired, but the key could not be saved to %s.\n"
+                   "Re-run as root (sudo) so the key can be stored.\n", key_path());
+        }
+        memset(psk, 0, sizeof(psk)); fp_usb_close(&io);
+        return 0;
+    }
+
+    printf("\nRESULT: the reader did not confirm the new key (%d, match=%d).\n"
+           "This usually means the white-box key format does not match this firmware.\n"
+           "Nothing was flashed or erased. Boot Windows once to re-pair the reader and\n"
+           "restore Windows Hello, and send me this output.\n", r, match);
+    memset(psk, 0, sizeof(psk));
+    fp_usb_close(&io);
+    return 1;
+}
