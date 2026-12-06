@@ -34,6 +34,12 @@ int fp_cmd_allowed(uint8_t cmd)
     case FP_CMD_MCU_WRITE:
         return fp_write_enabled ? 1 : 0;
 
+    /* TLS session setup: establishes an encrypted channel, changes nothing
+     * persistent on the reader, so always allowed. */
+    case FP_CMD_TLS_INIT:
+    case FP_CMD_TLS_CONFIRM:
+        return 1;
+
     /* Read-only set: always allowed. */
     case FP_CMD_NOP:
     case FP_CMD_RESET_SENSOR:
@@ -127,7 +133,7 @@ int fp_send_cmd(fp_io *io, uint8_t cmd, const uint8_t *data, uint16_t len)
     uint8_t frame[256];
     int total;
     if (!fp_cmd_allowed(cmd)) {
-        fprintf(stderr, "[fp] REFUSED command 0x%02X (not on the read-only list)\n", cmd);
+        fprintf(stderr, "[fp] REFUSED command 0x%02X (not allowed in this build)\n", cmd);
         return -10;
     }
     total = fp_build_cmd_frame(cmd, data, len, frame, sizeof(frame));
@@ -136,6 +142,28 @@ int fp_send_cmd(fp_io *io, uint8_t cmd, const uint8_t *data, uint16_t len)
     if (fp_verbose)
         hexdump("TX", frame, (size_t)total, 32);
     return send_chunks(io, frame, (size_t)total);
+}
+
+int fp_send_tls_frame(fp_io *io, const uint8_t *record, uint16_t rlen)
+{
+    uint8_t *frame;
+    size_t total = (size_t)rlen + 4;
+    int r;
+    if (rlen == 0 || total > FP_MAX_FRAME)
+        return -1;
+    frame = malloc(total);
+    if (!frame)
+        return -1;
+    frame[0] = 0xB0;
+    frame[1] = (uint8_t)rlen;
+    frame[2] = (uint8_t)(rlen >> 8);
+    frame[3] = (uint8_t)(frame[0] + frame[1] + frame[2]);
+    memcpy(frame + 4, record, rlen);
+    if (fp_verbose)
+        hexdump("TX-TLS", frame, total, 16);
+    r = send_chunks(io, frame, total);
+    free(frame);
+    return r;
 }
 
 int fp_read_frame(fp_io *io, uint8_t *frame, uint16_t *len, int tmo_ms)

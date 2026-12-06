@@ -70,8 +70,19 @@ Then test coexistence on your hardware:
 | (none) | dry run: snapshot + explain, write nothing |
 | `--write` | generate, write and verify the macOS pairing key |
 | `--check` | is the macOS key still the one the reader uses? |
+| `--handshake` | open a TLS session with the stored key (proves the key works; writes nothing) |
 | `--backup FILE` | save a read-only snapshot and stop |
 | `-v` | print USB frames (key material redacted) |
+
+After a successful `--write`, confirm the encrypted channel actually opens:
+
+```sh
+sudo ./fppair --handshake | tee ~/Desktop/fppair-handshake.txt
+```
+
+`TLS handshake OK` means the pairing key is correct end to end and the reader
+accepts the encrypted channel - the last checkpoint before reading a finger.
+It writes nothing to the reader.
 
 ## If something goes wrong
 

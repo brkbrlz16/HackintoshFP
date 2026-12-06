@@ -9,6 +9,7 @@
 #include "fp_probe.h"
 #include "fp_dpapi.h"
 #include "fp_pair.h"
+#include "fp_tls.h"
 #include "mock_dev.h"
 
 static int fails = 0, checks = 0;
@@ -55,7 +56,9 @@ static void test_frames(void)
 
 static void test_allowlist(void)
 {
-    static const uint8_t forbidden[] = { 0xE0, 0xA4, 0xF0, 0xF4, 0x90, 0xD1, 0xD4,
+    /* 0xD1/0xD4 (TLS setup) are allowed now; everything here stays forbidden.
+     * 0xE0 is refused because the write gate is off in this test. */
+    static const uint8_t forbidden[] = { 0xE0, 0xA4, 0xF0, 0xF4, 0x90,
                                          0x20, 0x32, 0x34, 0x36, 0xD2 };
     mock_dev m; fp_io io;
     mock_init(&m); mock_attach(&m, &io);
@@ -400,8 +403,39 @@ static void test_pair_build_and_verify(void)
     CHECK(memcmp(want, got, 32) != 0);
 }
 
+
+static void test_tls_b0_frame(void)
+{
+    mock_dev m; fp_io io;
+    uint8_t rec[20];
+    mock_init(&m); mock_attach(&m, &io);
+    for (int i = 0; i < 20; i++) rec[i] = (uint8_t)(0x16 + i);
+    rec[0] = 22;                                   /* TLS handshake content type */
+    CHECK(fp_send_tls_frame(&io, rec, 20) == 0);
+    CHECK(m.last_frame_len == 24);
+    CHECK(m.last_frame[0] == 0xB0);
+    CHECK((m.last_frame[1] | (m.last_frame[2] << 8)) == 20);
+    CHECK(m.last_frame[3] == (uint8_t)(m.last_frame[0] + m.last_frame[1] + m.last_frame[2]));
+    CHECK(memcmp(m.last_frame + 4, rec, 20) == 0);
+}
+
+static void test_tls_config(void)
+{
+    uint8_t psk[32];
+    char cipher[64] = "", ver[16] = "";
+    for (int i = 0; i < 32; i++) psk[i] = (uint8_t)(0x20 + i);
+    /* our PSK server completes against an OpenSSL PSK client with this key */
+    CHECK(fp_tls_selftest(psk, 0, cipher, sizeof(cipher), ver, sizeof(ver)) == 0);
+    CHECK(strcmp(cipher, "PSK-AES128-GCM-SHA256") == 0);
+    CHECK(strncmp(ver, "TLSv1.2", 7) == 0);
+    /* a wrong key must fail to complete (selftest returns 0 = expected failure) */
+    CHECK(fp_tls_selftest(psk, 1, NULL, 0, NULL, 0) == 0);
+}
+
 int main(void)
 {
+    test_tls_b0_frame();
+    test_tls_config();
     test_write_gate();
     test_pair_build_and_verify();
     test_dpapi_parse();

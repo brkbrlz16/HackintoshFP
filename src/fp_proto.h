@@ -26,6 +26,8 @@
 #define FP_CMD_SET_DRV_STATE 0x97  /* {state,2}, more=1: volatile host-driver flag */
 #define FP_CMD_MCU_READ     0xE4   /* {type32,0,0,0,0} production read */
 #define FP_CMD_MCU_WRITE    0xE0   /* production write (pairing key). Gated. */
+#define FP_CMD_TLS_INIT     0xD1   /* {0,0}: MCU starts TLS, sends ClientHello */
+#define FP_CMD_TLS_CONFIRM  0xD4   /* {0,0}: host confirms handshake complete */
 
 /* Production data types (MCU read) */
 #define FP_DT_PSK_SEAL      0xBB010002u  /* host seal + entropy (Windows: DPAPI blob) */
@@ -59,6 +61,10 @@ int fp_build_cmd_frame(uint8_t cmd, const uint8_t *data, uint16_t len,
 
 int fp_send_nop(fp_io *io);
 int fp_send_cmd(fp_io *io, uint8_t cmd, const uint8_t *data, uint16_t len);
+
+/* Send one TLS record wrapped in a B0 frame. Not a command (no allowlist),
+ * it is the encrypted-channel transport. Returns 0 ok, <0 on error. */
+int fp_send_tls_frame(fp_io *io, const uint8_t *record, uint16_t rlen);
 
 /* Read one reassembled frame (A0/B0/C0). 0 ok, -1 timeout. */
 int fp_read_frame(fp_io *io, uint8_t *frame, uint16_t *len, int tmo_ms);

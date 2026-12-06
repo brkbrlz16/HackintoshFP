@@ -11,7 +11,8 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 0b. Probe 0.2: decode the Windows DPAPI seal, check a recovered key | done |
 | 1a. Windows key reuse: blocked - driver seals its PSK with a secret we can't reproduce | abandoned |
 | 1b. `fppair`: give macOS its own pairing key + verify | **this build** |
-| 2. TLS 1.2 PSK session, finger detection and image capture | next |
+| 2a. `fppair --handshake`: TLS 1.2 PSK session (Mac as server) | **this build** |
+| 2b. Finger detection and image capture (80x64) | next |
 | 2. Finger detection and image capture (80x64) | |
 | 3. Enrollment and matching | |
 | 4. Lock screen, admin dialogs, `sudo`; settings pane | |
