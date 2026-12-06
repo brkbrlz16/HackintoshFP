@@ -33,6 +33,14 @@ jobs:
           ./build/fpprobe --version
           ./build/fppair --version
 
+      - name: OpenCV layout (diagnostic)
+        run: |
+          echo "prefix: $(brew --prefix opencv 2>/dev/null)"
+          echo "-- opencv.hpp --"; find -L "$(brew --prefix opencv)" -name opencv.hpp 2>/dev/null | head
+          echo "-- mat.hpp --";    find -L "$(brew --prefix opencv)" -name mat.hpp 2>/dev/null | head
+          echo "-- libs --";       find -L "$(brew --prefix opencv)/lib" -name 'libopencv_core*' 2>/dev/null | head
+          echo "-- make vars --";  make -p 2>/dev/null | grep -E '^OPENCV_(INCROOT|CFLAGS|LIBS|LIBDIR) ' || true
+
       - name: Build fpmatch (OpenCV)
         run: make fpmatch
 
