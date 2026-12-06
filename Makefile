@@ -34,15 +34,15 @@ ifeq ($(UNAME),Darwin)
   PAIR_LIBS  := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a \
                 $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS)
   TEST_LIBS  := $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a
-  # Homebrew keeps opencv's pkg-config file outside the default search path.
+  # Discover OpenCV rather than assume its layout: find the directory that
+  # actually contains opencv2/opencv.hpp, and the dir holding the dylibs.
   OPENCV_PREFIX ?= $(shell brew --prefix opencv 2>/dev/null)
-  ifeq ($(shell PKG_CONFIG_PATH=$(OPENCV_PREFIX)/lib/pkgconfig pkg-config --exists opencv4 && echo y),y)
-    OPENCV_CFLAGS := $(shell PKG_CONFIG_PATH=$(OPENCV_PREFIX)/lib/pkgconfig pkg-config --cflags opencv4)
-    OPENCV_LIBS   := $(shell PKG_CONFIG_PATH=$(OPENCV_PREFIX)/lib/pkgconfig pkg-config --libs opencv4)
-  else
-    OPENCV_CFLAGS := -I$(OPENCV_PREFIX)/include/opencv4
-    OPENCV_LIBS   := -L$(OPENCV_PREFIX)/lib -lopencv_core -lopencv_imgproc -lopencv_features2d -lopencv_flann
-  endif
+  OPENCV_HDR    := $(shell find -L $(OPENCV_PREFIX)/include -type f -name opencv.hpp -path '*/opencv2/*' 2>/dev/null | head -1)
+  OPENCV_INCROOT := $(patsubst %/opencv2/opencv.hpp,%,$(OPENCV_HDR))
+  OPENCV_LIBDL  := $(shell find -L $(OPENCV_PREFIX)/lib -name 'libopencv_core*.dylib' 2>/dev/null | head -1)
+  OPENCV_LIBDIR := $(dir $(OPENCV_LIBDL))
+  OPENCV_CFLAGS := $(if $(OPENCV_INCROOT),-I$(OPENCV_INCROOT),)
+  OPENCV_LIBS   := -L$(OPENCV_LIBDIR) -lopencv_core -lopencv_imgproc -lopencv_features2d -lopencv_flann
   MATCH_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a \
                 $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS) $(OPENCV_LIBS)
   SIGN       := codesign --force --sign -
