@@ -22,22 +22,24 @@ jobs:
       - name: Test against a simulated reader
         run: make test
 
-      - name: Check the binary is self-contained
+      - name: Check the binaries are self-contained
         run: |
-          file build/fpprobe
-          otool -L build/fpprobe
-          if otool -L build/fpprobe | grep -E '/usr/local|/opt/homebrew'; then
-            echo "fpprobe still links a Homebrew library"; exit 1
-          fi
+          for b in build/fpprobe build/fppair; do
+            file "$b"; otool -L "$b"
+            if otool -L "$b" | grep -E '/usr/local|/opt/homebrew'; then
+              echo "$b still links a Homebrew library"; exit 1
+            fi
+          done
           ./build/fpprobe --version
+          ./build/fppair --version
 
       - name: Package
         run: |
           mkdir -p dist
-          cp build/fpprobe docs/RUNNING.md dist/
-          tar -czf fpprobe-macos-x86_64.tar.gz -C dist .
+          cp build/fpprobe build/fppair docs/RUNNING.md dist/
+          tar -czf hackintoshfp-macos-x86_64.tar.gz -C dist .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: fpprobe-macos-x86_64
-          path: fpprobe-macos-x86_64.tar.gz
+          name: hackintoshfp-macos-x86_64
+          path: hackintoshfp-macos-x86_64.tar.gz

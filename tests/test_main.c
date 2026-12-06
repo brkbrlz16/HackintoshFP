@@ -8,6 +8,7 @@
 #include "fp_wb.h"
 #include "fp_probe.h"
 #include "fp_dpapi.h"
+#include "fp_pair.h"
 #include "mock_dev.h"
 
 static int fails = 0, checks = 0;
@@ -343,8 +344,66 @@ static void test_probe_check_key(void)
     free(txt);
 }
 
+
+static void test_write_gate(void)
+{
+    mock_dev m; fp_io io;
+    uint8_t tlv[FP_PAIR_TLV_MAX];
+    mock_init(&m); mock_attach(&m, &io);
+    /* gate closed: fp_mcu_write refuses and nothing reaches the device */
+    fp_write_enabled = 0;
+    CHECK(fp_cmd_allowed(FP_CMD_MCU_WRITE) == 0);
+    CHECK(fp_mcu_write(&io, tlv, 16) == -10);
+    CHECK(m.writes == 0);
+    /* firmware/erase/config can never be sent, gate open or not */
+    fp_write_enabled = 1;
+    CHECK(fp_cmd_allowed(0xA4) == 0);   /* ClearApp */
+    CHECK(fp_cmd_allowed(0xF0) == 0);   /* fw slice */
+    CHECK(fp_cmd_allowed(0xF4) == 0);   /* fw finish */
+    CHECK(fp_cmd_allowed(0x90) == 0);   /* download config */
+    CHECK(fp_cmd_allowed(FP_CMD_MCU_WRITE) == 1);
+    fp_write_enabled = 0;
+}
+
+static void test_pair_build_and_verify(void)
+{
+    mock_dev m; fp_io io;
+    uint8_t psk[32], tlv[FP_PAIR_TLV_MAX], want[32], got[32];
+    for (int i = 0; i < 32; i++) psk[i] = (uint8_t)(0x11 * i + 3);
+
+    int n = fp_pair_build_tlv(psk, tlv, sizeof(tlv));
+    CHECK(n > 0 && (n % 4) == 0);
+    /* TLV carries both records and the 102-byte white-box blob */
+    CHECK((uint32_t)(tlv[0]|(tlv[1]<<8)|(tlv[2]<<16)|((uint32_t)tlv[3]<<24)) == FP_DT_PSK_SEAL);
+
+    mock_init(&m); mock_attach(&m, &io);
+    CHECK(m.wb.status == 1 && m.hash.status == 1);   /* fresh reader: no key */
+
+    fp_write_enabled = 1;
+    CHECK(fp_mcu_write(&io, tlv, (uint16_t)n) == 0);
+    fp_write_enabled = 0;
+    CHECK(m.writes == 1);
+    CHECK(m.wb.status == 0 && m.hash.status == 0);    /* reader now holds a key */
+
+    /* the reader's hash must equal SHA-256 of our white-box envelope */
+    CHECK(fp_key_hash(psk, want) == 0);
+    int present = 0;
+    uint8_t buf[256]; uint16_t bl = sizeof(buf); int st = -1;
+    CHECK(fp_mcu_read(&io, FP_DT_PSK_HASH, buf, &bl, &st) == 0 && st == 0 && bl >= 40);
+    memcpy(got, buf + 8, 32);
+    CHECK(memcmp(want, got, 32) == 0);
+    (void)present;
+
+    /* a different key must NOT verify */
+    uint8_t other[32]; memcpy(other, psk, 32); other[0] ^= 0xFF;
+    CHECK(fp_key_hash(other, want) == 0);
+    CHECK(memcmp(want, got, 32) != 0);
+}
+
 int main(void)
 {
+    test_write_gate();
+    test_pair_build_and_verify();
     test_dpapi_parse();
     test_probe_real_shape();
     test_probe_check_key();

@@ -17,10 +17,24 @@
 #include "fp_proto.h"
 
 int fp_verbose = 0;
+int fp_write_enabled = 0;
 
 int fp_cmd_allowed(uint8_t cmd)
 {
     switch (cmd) {
+    /* Firmware / erase / config: never sendable, whatever the gate says.
+     * Listed explicitly so the intent is unmistakable. */
+    case 0xA4:   /* ClearApp (erase application firmware) */
+    case 0xF0:   /* firmware slice */
+    case 0xF4:   /* firmware finish */
+    case 0x90:   /* DownloadConfig */
+        return 0;
+
+    /* The single write command, only when a tool has opted in. */
+    case FP_CMD_MCU_WRITE:
+        return fp_write_enabled ? 1 : 0;
+
+    /* Read-only set: always allowed. */
     case FP_CMD_NOP:
     case FP_CMD_RESET_SENSOR:
     case FP_CMD_READ_OTP:
@@ -259,6 +273,30 @@ int fp_mcu_read(fp_io *io, uint32_t type, uint8_t *out, uint16_t *len,
         memcpy(out, rsp + 1, n);
         *len = n;
         return 0;
+    }
+    return r;
+}
+
+int fp_mcu_write(fp_io *io, const uint8_t *tlv, uint16_t len)
+{
+    uint8_t rsp[16];
+    int r = -3;
+    if (!fp_write_enabled || !fp_cmd_allowed(FP_CMD_MCU_WRITE)) {
+        fprintf(stderr, "[fp] REFUSED write 0x%02X (write gate off)\n", FP_CMD_MCU_WRITE);
+        return -10;
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint16_t rl = sizeof(rsp);
+        r = fp_cmd_wait(io, FP_CMD_MCU_WRITE, tlv, len, rsp, &rl, 3000);
+        if (r == -10)
+            return r;
+        if (r == 0) {
+            if (rl >= 1 && rsp[0] == 0)
+                return 0;
+            return -5;              /* MCU rejected the write */
+        }
+        if (io->sleep_ms)
+            io->sleep_ms(io->ctx, 200);
     }
     return r;
 }

@@ -25,6 +25,7 @@
 #define FP_CMD_CHIPREG_READ 0x82   /* {0,reg16,len16} */
 #define FP_CMD_SET_DRV_STATE 0x97  /* {state,2}, more=1: volatile host-driver flag */
 #define FP_CMD_MCU_READ     0xE4   /* {type32,0,0,0,0} production read */
+#define FP_CMD_MCU_WRITE    0xE0   /* production write (pairing key). Gated. */
 
 /* Production data types (MCU read) */
 #define FP_DT_PSK_SEAL      0xBB010002u  /* host seal + entropy (Windows: DPAPI blob) */
@@ -41,9 +42,15 @@ typedef struct fp_io {
 
 extern int fp_verbose;   /* hex-dump frames to stderr (production reads redacted) */
 
-/* 1 if this build is allowed to send cmd, 0 otherwise.
- * The probe is read-only: anything that erases, flashes, writes keys,
- * downloads config or starts TLS is refused before it reaches USB. */
+/* Gate for the one write command (0xE0, MCU/pairing write). 0 by default, so
+ * every build is read-only until it opts in. fpprobe never sets it; fppair
+ * sets it only for the pairing write. Firmware/erase/config commands are
+ * refused in fp_cmd_allowed regardless of this flag - they can never be sent. */
+extern int fp_write_enabled;
+
+/* 1 if this build is allowed to send cmd, 0 otherwise. Read commands are
+ * always allowed; 0xE0 only when fp_write_enabled; ClearApp (0xA4), firmware
+ * slice/finish (0xF0/0xF4) and DownloadConfig (0x90) are NEVER allowed. */
 int fp_cmd_allowed(uint8_t cmd);
 
 /* Build an A0 command frame into out; returns total length or <0. */
@@ -66,5 +73,10 @@ int fp_cmd_wait(fp_io *io, uint8_t cmd, const uint8_t *data, uint16_t len,
  * and out = [type32][len32][payload] (status byte stripped). */
 int fp_mcu_read(fp_io *io, uint32_t type, uint8_t *out, uint16_t *len,
                 int *mcu_status);
+
+/* Production write (0xE0). Refused unless fp_write_enabled is set.
+ * Returns 0 if the MCU accepted (status 0), -5 if it rejected,
+ * -10 if the write gate is off, other <0 on transport error. */
+int fp_mcu_write(fp_io *io, const uint8_t *tlv, uint16_t len);
 
 #endif

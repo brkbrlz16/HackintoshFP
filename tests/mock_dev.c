@@ -6,6 +6,7 @@
  * then the data response, split into 64-byte packets.
  */
 #include <string.h>
+#include <openssl/evp.h>
 #include "mock_dev.h"
 
 void mock_init(mock_dev *m)
@@ -114,6 +115,32 @@ static void handle(mock_dev *m, const uint8_t *f)
             mock_rec none = { .status = 1 };
             answer_record(m, type, &none);
         }
+        break;
+    }
+    case 0xE0: {
+        /* production write: parse TLV, store the 0xBB010003 white-box record,
+         * recompute the key hash the way the real MCU would. */
+        m->writes++;
+        uint16_t p = 0;
+        while (p + 8 <= dlen) {
+            uint32_t t = (uint32_t)data[p] | ((uint32_t)data[p+1]<<8) |
+                         ((uint32_t)data[p+2]<<16) | ((uint32_t)data[p+3]<<24);
+            uint32_t ln = (uint32_t)data[p+4] | ((uint32_t)data[p+5]<<8) |
+                          ((uint32_t)data[p+6]<<16) | ((uint32_t)data[p+7]<<24);
+            p += 8;
+            if (p + ln > dlen) break;
+            if (t == FP_DT_PSK_WB && ln <= sizeof(m->wb.data)) {
+                memcpy(m->wb.data, data + p, ln); m->wb.len = (uint16_t)ln; m->wb.status = 0;
+                unsigned int hl = 0;
+                EVP_Digest(m->wb.data, ln, m->hash.data, &hl, EVP_sha256(), NULL);
+                m->hash.len = 32; m->hash.status = 0;
+            } else if (t == FP_DT_PSK_SEAL && ln <= sizeof(m->seal.data)) {
+                memcpy(m->seal.data, data + p, ln); m->seal.len = (uint16_t)ln; m->seal.status = 0;
+            }
+            p = (uint16_t)(p + ln);
+        }
+        uint8_t ok = 0;
+        push_frame(m, 0xE2, &ok, 1);
         break;
     }
     default:

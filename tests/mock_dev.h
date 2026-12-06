@@ -32,6 +32,7 @@ typedef struct mock_dev {
     size_t   last_frame_len;
     uint8_t  cmd_log[MOCK_MAX_LOG];
     int      ncmds;
+    int      writes;
 
     /* internals */
     uint8_t  tx[4096];
