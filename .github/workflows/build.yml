@@ -1,4 +1,4 @@
-name: Build fpprobe
+name: Build HackintoshFP
 
 on:
   push:
@@ -13,16 +13,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install libusb and OpenSSL
-        run: brew install libusb openssl@3
+      - name: Install dependencies
+        run: brew install libusb openssl@3 opencv dylibbundler
 
-      - name: Build
+      - name: Build fpprobe + fppair (self-contained)
         run: make
 
       - name: Test against a simulated reader
         run: make test
 
-      - name: Check the binaries are self-contained
+      - name: Check fpprobe/fppair are self-contained
         run: |
           for b in build/fpprobe build/fppair; do
             file "$b"; otool -L "$b"
@@ -33,10 +33,16 @@ jobs:
           ./build/fpprobe --version
           ./build/fppair --version
 
+      - name: Build fpmatch (OpenCV)
+        run: make fpmatch
+
       - name: Package
         run: |
           mkdir -p dist
-          cp build/fpprobe build/fppair docs/RUNNING.md dist/
+          cp build/fpprobe build/fppair build/fpmatch docs/RUNNING.md dist/
+          # Bundle fpmatch's OpenCV dylibs next to it so it runs without Homebrew.
+          dylibbundler -od -b -x dist/fpmatch -d dist/libs -p @executable_path/libs
+          otool -L dist/fpmatch
           tar -czf hackintoshfp-macos-x86_64.tar.gz -C dist .
 
       - uses: actions/upload-artifact@v4

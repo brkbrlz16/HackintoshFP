@@ -14,7 +14,7 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 2a. `fppair --handshake`: TLS 1.2 PSK session (Mac as server) | **this build** |
 | 2b. `fppair --capture`: sensor bring-up + one 80x64 image (direct exposure) | **this build** |
 | 2c. `fppair --scan`: finger-detection capture + baseline | **this build** |
-| 3. Enrollment and matching (SIGFM/OpenCV) | next |
+| 3. `fpmatch` enroll + match (SIGFM/OpenCV) | **this build** |
 | 4. macOS integration + auto-repair helper (`--ensure` done) | later |
 | 2. Finger detection and image capture (80x64) | |
 | 3. Enrollment and matching | |
@@ -62,5 +62,6 @@ Protocol knowledge comes from
 [sorguido/goodix-27c6-5125](https://github.com/sorguido/goodix-27c6-5125) and
 [goodix-fp-linux-dev](https://github.com/goodix-fp-linux-dev). Because the
 white-box constants and framing are derived from Rockytkg's code, this project
-is GPL-2.0-or-later (see `LICENSE`). No Goodix firmware or driver files are
-included.
+is GPL-2.0-or-later (see `LICENSE`). The SIGFM matcher in `src/sigfm/` is vendored
+from the goodix-fp-linux-dev libfprint fork (LGPL-2.1-or-later; see
+`src/sigfm/README.md`). No Goodix firmware or driver files are included.

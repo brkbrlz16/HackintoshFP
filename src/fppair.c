@@ -34,7 +34,7 @@
 #include "fp_capture.h"
 #include "fp_img.h"
 
-#define FPPAIR_VERSION "0.6.0"
+#define FPPAIR_VERSION "0.7.0"
 
 static const char *key_path(void)
 {
@@ -332,7 +332,8 @@ static int do_scan(fp_io *io)
     }
     fp_send_cmd(io, FP_CMD_TLS_CONFIRM, z2, 2);
 
-    printf("\n>>> Keep your finger OFF the reader. Sampling the no-finger baseline...\n");
+    printf("\n>>> Keep your finger OFF the reader.\n");
+    for (int s = 3; s > 0; s--) { printf("    sampling baseline in %d...\n", s); if (io->sleep_ms) io->sleep_ms(io->ctx, 1000); }
     if (fp_fdt_sample_base(t, io, &st) != 0)
         printf("note      : FDT baseline sample did not confirm (continuing)\n");
     if (fp_fdt_capture_base_image(t, io, &st) != 0)

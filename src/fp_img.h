@@ -23,6 +23,12 @@ void fp_unpack12_transpose(const uint8_t *in, unsigned packed_len, uint8_t *out1
 /* 16-bit frame -> 8-bit grayscale via 1%/99% percentile stretch. */
 void fp_img16_to8(const uint8_t *img16, int w, int h, uint8_t *out8);
 
+/* Unsharp local-contrast enhancement in place-safe form (out may equal in):
+ * out = clamp(in + boost*(in - gaussian(in, sigma))). Improves SIFT keypoint
+ * yield on the small, low-contrast 80x64 frames. Ported from Rockytkg imgproc. */
+void fp_img_enhance(const uint8_t *in8, uint8_t *out8, int w, int h,
+                    float boost, float sigma);
+
 /* Write a binary PGM (P5). 0 ok, <0 on error. */
 int fp_write_pgm(const char *path, const uint8_t *gray8, int w, int h);
 

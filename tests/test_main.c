@@ -12,6 +12,8 @@
 #include "fp_tls.h"
 #include "fp_img.h"
 #include "fp_capture.h"
+#include "fp_tmpl.h"
+#include "fp_enroll.h"
 #include "mock_dev.h"
 
 static int fails = 0, checks = 0;
@@ -555,8 +557,71 @@ static void test_fdt_classify(void)
     CHECK(res != 2 && res != 0);
 }
 
+
+static void fill_img(uint8_t *g, int seed)
+{
+    for (int i = 0; i < FP_IMG_PX; i++)
+        g[i] = (uint8_t)((i * 7 + seed * 101) & 0xff);
+}
+
+static void test_tmpl_store(void)
+{
+    fp_tmpl t, u;
+    uint8_t *buf; size_t len;
+    fp_tmpl_init(&t);
+    uint8_t a[50], b[80];
+    memset(a, 0xAB, sizeof(a)); memset(b, 0xCD, sizeof(b));
+    CHECK(fp_tmpl_add(&t, a, sizeof(a)) == 0);
+    CHECK(fp_tmpl_add(&t, b, sizeof(b)) == 0);
+    CHECK(t.count == 2);
+    CHECK(fp_tmpl_serialize(&t, &buf, &len) == 0);
+    CHECK(fp_tmpl_parse(buf, len, &u) == 0);
+    CHECK(u.count == 2 && u.blob_len[0] == 50 && u.blob_len[1] == 80);
+    CHECK(memcmp(u.blob[0], a, 50) == 0 && memcmp(u.blob[1], b, 80) == 0);
+    /* truncated buffer rejected */
+    fp_tmpl v;
+    CHECK(fp_tmpl_parse(buf, len - 1, &v) != 0);
+    free(buf); fp_tmpl_free(&t); fp_tmpl_free(&u);
+}
+
+static void test_enroll_verify(void)
+{
+    fp_tmpl t;
+    uint8_t finger[FP_IMG_PX], same[FP_IMG_PX], other[FP_IMG_PX], flat[FP_IMG_PX];
+    fill_img(finger, 1); memcpy(same, finger, sizeof(same)); fill_img(other, 99);
+    memset(flat, 128, sizeof(flat));
+
+    fp_tmpl_init(&t);
+    /* a flat image has too few features and must be rejected */
+    int kp = fp_enroll_add_image(&t, flat, FP_IMG_W, FP_IMG_H);
+    CHECK(kp < FP_ENROLL_MIN_KEYPOINTS && t.count == 0);
+    /* a structured image enrolls */
+    kp = fp_enroll_add_image(&t, finger, FP_IMG_W, FP_IMG_H);
+    CHECK(kp >= FP_ENROLL_MIN_KEYPOINTS && t.count == 1);
+
+    int sg = fp_verify_image(&t, same, FP_IMG_W, FP_IMG_H);
+    int so = fp_verify_image(&t, other, FP_IMG_W, FP_IMG_H);
+    CHECK(sg >= fp_sigfm_threshold());   /* same finger matches */
+    CHECK(so <  fp_sigfm_threshold());   /* a different image does not */
+    fp_tmpl_free(&t);
+}
+
+static void test_img_enhance(void)
+{
+    uint8_t in[FP_IMG_PX], out[FP_IMG_PX];
+    for (int i = 0; i < FP_IMG_PX; i++) in[i] = (uint8_t)(i % 80 < 40 ? 100 : 160);
+    fp_img_enhance(in, out, FP_IMG_W, FP_IMG_H, 0.8f, 1.5f);
+    int changed = 0;
+    for (int i = 0; i < FP_IMG_PX; i++) if (out[i] != in[i]) changed = 1;
+    CHECK(changed);                      /* sharpening alters the edge region */
+    for (int i = 0; i < FP_IMG_PX; i++) CHECK(out[i] <= 255);   /* stays in range */
+}
+
 int main(void)
 {
+    test_tmpl_store();
+    test_enroll_verify();
+    test_img_enhance();
     test_fdt_classify();
     test_crc32();
     test_unpack12();

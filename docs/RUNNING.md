@@ -91,6 +91,24 @@ Keep your finger off while it samples the baseline, then press when prompted. On
 success it writes `~/Desktop/goodix-scan.pgm`. This is the finicky step; if no
 image comes back, re-run with `-v` and send the output so I can tune detection.
 
+## fpmatch: enroll and verify (stage 2)
+
+`fpmatch` turns captures into fingerprint templates and matches them. It needs
+OpenCV, which is why the download includes a `libs/` folder next to it - keep
+them together. Templates store SIGFM features only, never raw images.
+
+```sh
+sudo ./fpmatch --enroll index -n 8     # press 8 times for finger "index"
+sudo ./fpmatch --verify                # press once; matches against all fingers
+sudo ./fpmatch --list
+sudo ./fpmatch --delete index
+```
+
+If genuine presses score below the threshold, tune it per-reader with
+`GOODIX_SIGFM_SCORE_THRESHOLD` (lower = more lenient), e.g.
+`sudo GOODIX_SIGFM_SCORE_THRESHOLD=6 ./fpmatch --verify`, and tell me the
+scores so I can set a sensible default.
+
 After the handshake works, try capturing an image. Hold a finger on the reader
 while it runs:
 

@@ -61,3 +61,48 @@ int fp_write_pgm(const char *path, const uint8_t *gray8, int w, int h)
     fclose(f);
     return ok ? 0 : -1;
 }
+
+/* ---- unsharp local-contrast enhancement (Rockytkg imgproc, GPL-2.0+) ---- */
+#include <stdlib.h>
+#include <math.h>
+
+static void gaussian_blur_u8(const uint8_t *in, uint8_t *out, int w, int h, float sigma)
+{
+    int r = (int)ceilf(3.0f * sigma);
+    if (r < 1) r = 1;
+    int klen = 2 * r + 1;
+    float *k = malloc((size_t)klen * sizeof(float));
+    uint8_t *tmp = malloc((size_t)w * h);
+    if (!k || !tmp) { free(k); free(tmp); memcpy(out, in, (size_t)w * h); return; }
+    float ksum = 0.0f;
+    for (int i = -r; i <= r; i++) { float t = (float)i; k[i + r] = expf(-(t * t) / (2.0f * sigma * sigma)); ksum += k[i + r]; }
+    for (int i = 0; i < klen; i++) k[i] /= ksum;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = &in[y * w];
+        for (int x = 0; x < w; x++) {
+            float acc = 0.0f;
+            for (int j = -r; j <= r; j++) { int sx = x + j; if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1; acc += k[j + r] * row[sx]; }
+            tmp[y * w + x] = (uint8_t)(acc + 0.5f);
+        }
+    }
+    for (int x = 0; x < w; x++)
+        for (int y = 0; y < h; y++) {
+            float acc = 0.0f;
+            for (int j = -r; j <= r; j++) { int sy = y + j; if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1; acc += k[j + r] * tmp[sy * w + x]; }
+            out[y * w + x] = (uint8_t)(acc + 0.5f);
+        }
+    free(k); free(tmp);
+}
+
+void fp_img_enhance(const uint8_t *in8, uint8_t *out8, int w, int h, float boost, float sigma)
+{
+    uint8_t *blur = malloc((size_t)w * h);
+    if (!blur) { if (out8 != in8) memcpy(out8, in8, (size_t)w * h); return; }
+    gaussian_blur_u8(in8, blur, w, h, sigma);
+    for (int i = 0; i < w * h; i++) {
+        int d = (int)in8[i] - (int)blur[i];
+        int v = (int)in8[i] + (int)lroundf(boost * (float)d);
+        out8[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+    free(blur);
+}
