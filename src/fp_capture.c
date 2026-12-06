@@ -67,12 +67,15 @@ static void cfg_modify(uint8_t *cfg, uint16_t reg, uint16_t val, int section, in
     }
 }
 
-/* Patch exposure DAC + tcode/delta from OTP (Rockytkg gx_otp_patch_config). */
-static void otp_patch(uint8_t *cfg, const uint8_t *otp, uint16_t otp_len, uint16_t chipid)
+/* Patch exposure DAC + tcode/delta from OTP (Rockytkg gx_otp_patch_config).
+ * When st is non-NULL, fills st->fdt_delta / st->fdt_tcode. */
+static void otp_patch(uint8_t *cfg, const uint8_t *otp, uint16_t otp_len,
+                      uint16_t chipid, fp_sensor_state *st)
 {
     uint8_t dac[4];
     int have_dac = 0;
 
+    if (st) { st->fdt_delta = 21; st->fdt_tcode = 128; }
     if (otp_len < 64)
         return;
     if (otp[50] && otp[51] && otp[52] && otp[53] && crc8(otp + 50, 4) == otp[62]) {
@@ -108,6 +111,7 @@ static void otp_patch(uint8_t *cfg, const uint8_t *otp, uint16_t otp_len, uint16
         cfg_modify(cfg, 0x5C, tcode, 0, 0);
         uint8_t delta = (uint8_t)((((100u * ((td & 0xF) + 2)) << 8) / tcode / 3) >> 4);
         cfg_modify(cfg, 0x82, (uint16_t)(delta << 8), 2, 2);
+        if (st) { st->fdt_tcode = tcode; st->fdt_delta = delta; }
     }
     if (otp[27] && (chipid == 0x2504 || chipid == 0x2503)) {
         uint8_t b = otp[27], o;
@@ -120,15 +124,24 @@ static void otp_patch(uint8_t *cfg, const uint8_t *otp, uint16_t otp_len, uint16
     }
 }
 
-int fp_sensor_config(fp_io *io, const uint8_t *otp, uint16_t otp_len, uint16_t chipid)
+int fp_sensor_config(fp_io *io, const uint8_t *otp, uint16_t otp_len,
+                     uint16_t chipid, fp_sensor_state *st)
 {
     uint8_t cfg[224];
     uint8_t rsp[8], rr[8];
     uint16_t rl, rrl;
     static const uint8_t rst[2] = { 1, 20 };
 
+    if (st) {
+        memset(st, 0, sizeof(*st));
+        st->sensor_type = 12;
+        st->w = FP_IMG_W;
+        st->h = FP_IMG_H;
+        st->fdt_delta = 21;
+        st->fdt_tcode = 128;
+    }
     memcpy(cfg, cfg_type12, sizeof(cfg));
-    otp_patch(cfg, otp, otp_len, chipid);
+    otp_patch(cfg, otp, otp_len, chipid, st);
 
     rrl = sizeof(rr);
     (void)fp_cmd_wait(io, FP_CMD_RESET_SENSOR, rst, 2, rr, &rrl, 1000);
@@ -248,6 +261,216 @@ int fp_capture_image_direct(fp_tls *tls, fp_io *io, uint8_t *img16,
         if (r == 0) { deadline -= 200; continue; }
         if (fp_parse_image_payload(pl, plen, img16, FP_IMG16_BYTES, size) == 0)
             return 0;
+    }
+    return -2;
+}
+
+/* ===================== finger-detection (FDT) capture ===================== */
+
+struct fdt_disc { uint8_t need, brows, bcols; uint8_t row_off[5], col_off[5]; uint16_t tdiv; };
+static const struct fdt_disc DISC12 = { 4, 2, 3, { 12, 44 }, { 4, 36, 68 }, 128 };
+
+static uint16_t px16(const uint8_t *img, uint32_t idx)
+{
+    return (uint16_t)(img[2 * idx] | (img[2 * idx + 1] << 8));
+}
+
+static int fdt_base_check(const uint8_t raw[12])
+{
+    for (int i = 0; i < 12; i += 2) {
+        uint8_t b = (uint8_t)(((raw[i] | (raw[i + 1] << 8)) >> 1));
+        if (b == 0 || b == 0xFF)
+            return 0;
+    }
+    return 1;
+}
+
+static int fdt_learn_down(fp_sensor_state *st, const uint8_t raw[12])
+{
+    if (!fdt_base_check(raw))
+        return -1;
+    for (int i = 0; i < 12; i += 2) {
+        uint16_t v = (uint16_t)(raw[i] | (raw[i + 1] << 8));
+        uint16_t w = (uint16_t)(((v >> 1) << 8) | 0x80);
+        st->down_base[i] = (uint8_t)w;
+        st->down_base[i + 1] = (uint8_t)(w >> 8);
+    }
+    return 0;
+}
+
+static int fdt_learn_up(fp_sensor_state *st, const uint8_t raw[12], uint16_t touchflag)
+{
+    uint8_t delta = st->fdt_delta ? st->fdt_delta : 21;
+    if (!fdt_base_check(raw))
+        return -1;
+    for (int i = 0; i < 6; i++) {
+        uint16_t w;
+        if (!((touchflag >> i) & 1))
+            w = (uint16_t)(((delta - 2) << 8) | 0x80);
+        else {
+            uint16_t v = (uint16_t)(raw[2 * i] | (raw[2 * i + 1] << 8));
+            w = (uint16_t)(((delta + (v >> 1)) << 8) | 0x80);
+        }
+        st->up_base[2 * i] = (uint8_t)w;
+        st->up_base[2 * i + 1] = (uint8_t)(w >> 8);
+    }
+    return 0;
+}
+
+int fp_fdt_check_finger(const fp_sensor_state *st, const uint8_t *img)
+{
+    const struct fdt_disc *p = &DISC12;
+    if (!st->img_base_valid || st->w != FP_IMG_W || st->h != FP_IMG_H)
+        return -1;
+    uint32_t t = (uint32_t)st->fdt_tcode * 16u * st->fdt_delta / p->tdiv;
+    int hi = (int)(t * 1.4), lo = (int)(t * 0.6);
+    uint8_t v38 = 0, v40 = 0;
+    int v39 = 0, v41 = 0;
+
+    for (uint8_t br = 0; br < p->brows; br++) {
+        for (uint8_t bc = 0; bc < p->bcols; bc++) {
+            uint32_t sum_new = 0, sum_base = 0, sum_diff = 0;
+            int16_t di[64]; uint32_t di_n = 0;
+            for (uint8_t m = 0; m < 8; m++)
+                for (uint8_t n = 0; n < 8; n++) {
+                    uint32_t idx = (uint32_t)FP_IMG_W * (m + p->row_off[br]) + n + p->col_off[bc];
+                    uint16_t a = px16(st->img_base, idx), b = px16(img, idx);
+                    int16_t diff = (int16_t)((a > b) ? (a - b) : (b - a));
+                    sum_base += a; sum_new += b; sum_diff += (uint32_t)diff;
+                    di[di_n++] = diff;
+                }
+            uint32_t mean_base = sum_base / 64, mean_new = sum_new / 64, mean_diff = sum_diff / 64;
+            uint64_t var = 0;
+            for (uint32_t k = 0; k < 64; k++) {
+                int dd = (int)mean_diff - (int)di[k];
+                var += (uint64_t)(dd * dd);
+            }
+            var /= 63;
+            if (var > (uint32_t)hi) v38++;
+            if ((int)mean_diff > hi) v39 = 1;
+            if ((int)mean_diff < hi && (int)mean_diff > lo) v40++;
+            if (mean_new > mean_base + (uint32_t)hi) v41 = 1;
+        }
+    }
+    uint32_t v53 = 0, v54 = 0;
+    for (int r = 1; r < st->h - 1; r++)
+        for (int c = 1; c < st->w - 1; c++) {
+            uint32_t idx = (uint32_t)c + FP_IMG_W * r;
+            uint16_t a = px16(st->img_base, idx), b = px16(img, idx);
+            if (b > a + 32) v53++;
+            if (a > b + 32) v54++;
+        }
+    uint32_t plim = (uint32_t)((st->w * st->h - 2 * (st->w + st->h) + 4) * 0.1);
+    int v51 = v53 >= plim, v52 = v54 >= plim;
+    if (v38 >= p->need) return (v51 && !v52) ? 3 : 1;
+    if (v39) return v41 ? 3 : 1;
+    if (v40 < p->need) return 2;
+    return 0;
+}
+
+static int fdt_irq_status(const uint8_t *p, uint16_t plen)
+{
+    if (plen < 5 || (p[0] >> 4) != 3)
+        return -1;
+    return p[3] | (p[4] << 8);
+}
+
+int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
+{
+    static struct acc a;
+    static uint8_t pl[3 + 0x6C00];
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint8_t req[14];
+        req[0] = 9; req[1] = 1;
+        memcpy(&req[2], st->down_base, 12);
+        a.len = 0;
+        if (fp_send_cmd(io, 0x36, req, sizeof(req)) < 0)
+            continue;
+        int deadline = 1500;
+        while (deadline > 0) {
+            uint16_t plen = sizeof(pl);
+            int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
+            if (r <= 0) { deadline -= 200; continue; }
+            int irq = fdt_irq_status(pl, plen);
+            if (irq < 0) continue;
+            if (irq == 0x100 && plen >= 3 + 17) {
+                if (fdt_learn_down(st, &pl[3 + 4]) == 0) { st->base_valid = 1; return 0; }
+                break;
+            }
+            if (irq == 2 || irq == 0x200)
+                break;   /* finger on sensor during baseline: retry */
+        }
+    }
+    return -1;
+}
+
+int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st)
+{
+    uint16_t sz = 0;
+    if (fp_capture_image_direct(tls, io, st->img_base, &sz, 4000) != 0 || sz != FP_IMG16_BYTES)
+        return -1;
+    st->img_base_valid = 1;
+    return 0;
+}
+
+static void arm_fdt_down(fp_io *io, fp_sensor_state *st)
+{
+    if (st->base_valid) {
+        uint8_t fdt[16] = { 0 };
+        fdt[0] = 8; fdt[1] = 1;
+        memcpy(&fdt[2], st->down_base, 12);
+        fp_send_cmd(io, 0x32, fdt, sizeof(fdt));
+    } else {
+        uint8_t fdt[4] = { 8, 0, st->down_base[0], st->down_base[1] };
+        fp_send_cmd(io, 0x32, fdt, sizeof(fdt));
+    }
+}
+
+int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                         uint8_t *img16, uint16_t *size, int tmo_ms)
+{
+    static struct acc a;
+    static uint8_t pl[3 + 0x6C00];
+    int deadline = tmo_ms > 0 ? tmo_ms : 15000;
+    int rejects = 0;
+
+    arm_fdt_down(io, st);
+    a.len = 0;
+    int img_req = 0;
+    while (deadline > 0) {
+        uint16_t plen = sizeof(pl);
+        int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
+        if (r < 0) return -3;
+        if (r == 0) { deadline -= 200; continue; }
+
+        int irq = fdt_irq_status(pl, plen);
+        if (irq >= 0) {
+            if (plen >= 3 + 16) {
+                uint16_t tf = (uint16_t)(pl[3 + 2] | (pl[3 + 3] << 8));
+                if (irq == 2)      fdt_learn_up(st, &pl[3 + 4], tf);
+                else if (irq == 0x200) fdt_learn_down(st, &pl[3 + 4]);
+            }
+            if (irq == 2 && !img_req) {       /* finger down: ask for the image */
+                uint8_t im[2] = { 1, 0 };
+                img_req = 1;
+                fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2);
+            }
+            continue;
+        }
+        if (fp_parse_image_payload(pl, plen, img16, FP_IMG16_BYTES, size) == 0) {
+            int v = fp_fdt_check_finger(st, img16);
+            if (v == 1 || v == -1) {
+                uint8_t fup[14];                  /* arm finger-up for next time */
+                fup[0] = 10; fup[1] = 1;
+                memcpy(&fup[2], st->up_base, 12);
+                fp_send_cmd(io, 0x34, fup, sizeof(fup));
+                return 0;
+            }
+            if (++rejects > 4)
+                return -2;
+            img_req = 0;
+            arm_fdt_down(io, st);              /* void/bad/drift: re-arm */
+        }
     }
     return -2;
 }

@@ -13,7 +13,9 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 1b. `fppair`: give macOS its own pairing key + verify | **this build** |
 | 2a. `fppair --handshake`: TLS 1.2 PSK session (Mac as server) | **this build** |
 | 2b. `fppair --capture`: sensor bring-up + one 80x64 image (direct exposure) | **this build** |
-| 2c. Finger detection, enrollment and matching (SIGFM/OpenCV) | next |
+| 2c. `fppair --scan`: finger-detection capture + baseline | **this build** |
+| 3. Enrollment and matching (SIGFM/OpenCV) | next |
+| 4. macOS integration + auto-repair helper (`--ensure` done) | later |
 | 2. Finger detection and image capture (80x64) | |
 | 3. Enrollment and matching | |
 | 4. Lock screen, admin dialogs, `sudo`; settings pane | |

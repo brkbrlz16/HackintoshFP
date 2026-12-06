@@ -34,7 +34,7 @@
 #include "fp_capture.h"
 #include "fp_img.h"
 
-#define FPPAIR_VERSION "0.5.0"
+#define FPPAIR_VERSION "0.6.0"
 
 static const char *key_path(void)
 {
@@ -211,7 +211,7 @@ static int do_capture(fp_io *io)
       if (fp_cmd_wait(io, FP_CMD_READ_OTP, z, 2, otp, &rl, 500) == 0) otp_len = rl; }
 
     printf("sensor    : chip 0x%04X, OTP %u bytes; downloading config...\n", chipid, otp_len);
-    if (fp_sensor_config(io, otp, otp_len, chipid) != 0)
+    if (fp_sensor_config(io, otp, otp_len, chipid, NULL) != 0)
         printf("note      : config download did not confirm; trying capture anyway\n");
 
     fp_tls *t = fp_tls_server_new(psk);
@@ -252,12 +252,120 @@ static int do_capture(fp_io *io)
     return 0;
 }
 
+/* Generate a fresh key, write it, verify against the reader's hash, store it.
+ * Returns 0 on success. Prints its own result. */
+static int write_new_key(fp_io *io)
+{
+    uint8_t psk[32];
+    if (getentropy(psk, sizeof(psk)) != 0) {
+        printf("RESULT: could not get random bytes for the key.\n");
+        return 1;
+    }
+    uint8_t oldhash[32]; int oldpresent = 0;
+    if (read_mcu_hash(io, oldhash, &oldpresent) == 0 && oldpresent) {
+        char h[17]; fpr8(oldhash, h);
+        printf("current key hash (being replaced): %s...\n", h);
+    }
+    uint8_t tlv[FP_PAIR_TLV_MAX];
+    int tlvlen = fp_pair_build_tlv(psk, tlv, sizeof(tlv));
+    if (tlvlen < 0) { printf("RESULT: could not build the pairing record.\n"); memset(psk, 0, 32); return 1; }
+
+    fp_write_enabled = 1;
+    int r = fp_mcu_write(io, tlv, (uint16_t)tlvlen);
+    fp_write_enabled = 0;
+    memset(tlv, 0, sizeof(tlv));
+    if (r != 0) {
+        printf("\nRESULT: the write did not complete (%d). Firmware and calibration are\n"
+               "untouched; boot Windows once to let its driver re-pair the reader.\n", r);
+        memset(psk, 0, 32); return 1;
+    }
+    int match = 0;
+    r = verify_key(io, psk, &match);
+    if (r == 0 && match) {
+        if (save_key(psk) == 0) {
+            char h[17]; uint8_t kh[32]; fp_key_hash(psk, kh); fpr8(kh, h);
+            printf("\nRESULT: paired. The reader now uses the macOS key (hash %s...),\n"
+                   "stored at %s (root only).\n", h, key_path());
+        } else {
+            printf("\nRESULT: paired, but the key could not be saved to %s. Re-run with sudo.\n",
+                   key_path());
+        }
+        memset(psk, 0, 32); return 0;
+    }
+    printf("\nRESULT: the reader did not confirm the new key (%d, match=%d). Nothing was\n"
+           "flashed or erased. Boot Windows once to re-pair, and send me this output.\n", r, match);
+    memset(psk, 0, 32); return 1;
+}
+
+/* Stage 1b: finger-detection capture. Samples the baseline (finger off), then
+ * captures a real image when a finger presses. Writes nothing persistent. */
+static int do_scan(fp_io *io)
+{
+    uint8_t psk[32], otp[256];
+    uint16_t chipid = 0, otp_len = 0;
+    char err[200] = "";
+    const char *home = getenv("HOME") ? getenv("HOME") : ".";
+    char pgm[512], raw[512];
+
+    if (load_key(psk) != 0) { printf("RESULT: no stored macOS key - run --write first.\n"); return 1; }
+    static const uint8_t ds[2] = { 1, 2 };
+    fp_send_nop(io);
+    if (io->sleep_ms) io->sleep_ms(io->ctx, 10);
+    (void)fp_cmd_wait(io, FP_CMD_SET_DRV_STATE, ds, 2, NULL, NULL, 200);
+    { uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16]; uint16_t rl = sizeof(rsp);
+      if (fp_cmd_wait(io, FP_CMD_CHIPREG_READ, q, 5, rsp, &rl, 500) == 0 && rl >= 3)
+          chipid = (uint16_t)(rsp[1] | (rsp[2] << 8)); }
+    { uint8_t z[2] = { 0, 0 }; uint16_t rl = sizeof(otp);
+      if (fp_cmd_wait(io, FP_CMD_READ_OTP, z, 2, otp, &rl, 500) == 0) otp_len = rl; }
+
+    fp_sensor_state st;
+    printf("sensor    : chip 0x%04X, OTP %u bytes; downloading config...\n", chipid, otp_len);
+    fp_sensor_config(io, otp, otp_len, chipid, &st);
+
+    fp_tls *t = fp_tls_server_new(psk);
+    memset(psk, 0, sizeof(psk));
+    if (!t) { printf("RESULT: could not set up TLS.\n"); return 1; }
+    static const uint8_t z2[2] = { 0, 0 };
+    fp_send_cmd(io, FP_CMD_TLS_INIT, z2, 2);
+    if (fp_tls_pump_handshake(t, io, err, sizeof(err)) != 0) {
+        printf("RESULT: TLS handshake failed - %s\n", err); fp_tls_free(t); return 1;
+    }
+    fp_send_cmd(io, FP_CMD_TLS_CONFIRM, z2, 2);
+
+    printf("\n>>> Keep your finger OFF the reader. Sampling the no-finger baseline...\n");
+    if (fp_fdt_sample_base(t, io, &st) != 0)
+        printf("note      : FDT baseline sample did not confirm (continuing)\n");
+    if (fp_fdt_capture_base_image(t, io, &st) != 0)
+        printf("note      : no-finger image baseline failed (finger detection may be weak)\n");
+
+    printf(">>> Now PRESS your finger on the reader. Waiting up to 20s...\n");
+    static uint8_t img16[FP_IMG16_BYTES];
+    uint16_t size = 0;
+    int r = fp_capture_image_fdt(t, io, &st, img16, &size, 20000);
+    fp_tls_free(t);
+    if (r != 0 || size != FP_IMG16_BYTES) {
+        printf("\nRESULT: no finger image (%d, size=%u). The channel is fine. This is the\n"
+               "finicky step - re-run with -v and send the output so I can tune detection.\n", r, size);
+        return 1;
+    }
+    snprintf(pgm, sizeof(pgm), "%s/Desktop/goodix-scan.pgm", home);
+    snprintf(raw, sizeof(raw), "%s/Desktop/goodix-scan-raw.bin", home);
+    FILE *f = fopen(raw, "wb");
+    if (f) { fwrite(img16, 1, size, f); fclose(f); }
+    uint8_t g8[FP_IMG_PX];
+    fp_img16_to8(img16, FP_IMG_W, FP_IMG_H, g8);
+    fp_write_pgm(pgm, g8, FP_IMG_W, FP_IMG_H);
+    printf("\nRESULT: finger-detection capture worked -> %s\n"
+           "This is the capture enrollment will use. Next milestone: enroll + match.\n", pgm);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     fp_io io;
     char desc[128] = "";
     char backup[512];
-    int do_write = 0, do_check = 0, do_hs = 0, do_cap = 0;
+    int do_write = 0, do_check = 0, do_hs = 0, do_cap = 0, do_scan_ = 0, do_ensure = 0;
     const char *backup_only = NULL;
     struct utsname un;
     time_t now = time(NULL);
@@ -268,11 +376,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--check")) do_check = 1;
         else if (!strcmp(argv[i], "--handshake")) do_hs = 1;
         else if (!strcmp(argv[i], "--capture")) do_cap = 1;
+        else if (!strcmp(argv[i], "--scan")) do_scan_ = 1;
+        else if (!strcmp(argv[i], "--ensure")) do_ensure = 1;
         else if (!strcmp(argv[i], "--backup") && i + 1 < argc) backup_only = argv[++i];
         else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--version")) {
             printf("fppair %s\n", FPPAIR_VERSION); return 0;
         } else {
-            fprintf(stderr, "usage: %s [--write | --check | --handshake | --capture | --backup FILE] [-v]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--write|--ensure|--check|--handshake|--capture|--scan|--backup FILE] [-v]\n", argv[0]);
             return 2;
         }
     }
@@ -302,9 +412,16 @@ int main(int argc, char **argv)
         return r;
     }
 
-    /* --capture: bring up the sensor and grab one image */
+    /* --capture: bring up the sensor and grab one image (direct exposure) */
     if (do_cap) {
         r = do_capture(&io);
+        fp_usb_close(&io);
+        return r;
+    }
+
+    /* --scan: finger-detection capture (stage 1b) */
+    if (do_scan_) {
+        r = do_scan(&io);
         fp_usb_close(&io);
         return r;
     }
@@ -335,79 +452,41 @@ int main(int argc, char **argv)
              getenv("HOME") ? getenv("HOME") : ".", (long)now);
     snapshot(&io, backup);
 
+    /* --ensure: take the reader only if it isn't already ours (for the login
+     * helper, and to avoid the needless re-pair churn of repeated --write). */
+    if (do_ensure) {
+        uint8_t psk[32];
+        int match = 0;
+        if (load_key(psk) == 0 && verify_key(&io, psk, &match) == 0 && match) {
+            memset(psk, 0, sizeof(psk));
+            printf("\nRESULT: already paired to macOS - nothing to do.\n");
+            fp_usb_close(&io);
+            return 0;
+        }
+        memset(psk, 0, sizeof(psk));
+        printf("Reader is not on the macOS key - re-pairing...\n");
+        r = write_new_key(&io);
+        fp_usb_close(&io);
+        return r;
+    }
+
     if (!do_write) {
         printf("\nDRY RUN - nothing was written.\n"
-               "A --write run will:\n"
-               "  - generate a new 32-byte pairing key on this Mac,\n"
-               "  - write it to the reader's key slot (record 0xBB010003),\n"
-               "  - confirm the reader accepted it (via its own key hash),\n"
-               "  - store the key on this Mac, readable by root only.\n"
-               "It does NOT touch firmware or calibration, and cannot erase or flash.\n"
-               "After it, Windows Hello will re-pair the reader the next time you use it\n"
-               "there. Re-run with --write when you are ready:\n    sudo %s --write\n", argv[0]);
+               "A --write run generates a new 32-byte pairing key, writes it to the\n"
+               "reader's key slot, confirms it via the reader's own hash, and stores it\n"
+               "on this Mac (root only). It does NOT touch firmware or calibration and\n"
+               "cannot erase or flash. After it, Windows Hello re-pairs on its next use.\n"
+               "Re-run when ready:   sudo %s --write   (or --ensure to write only if needed)\n",
+               argv[0]);
         fp_usb_close(&io);
         return 0;
     }
 
-    /* --write: generate, write, verify */
-    uint8_t psk[32];
-    if (getentropy(psk, sizeof(psk)) != 0) {
-        printf("RESULT: could not get random bytes for the key.\n");
-        fp_usb_close(&io); return 1;
-    }
-
-    /* Record the current key hash for the backup trail (before overwriting). */
-    uint8_t oldhash[32]; int oldpresent = 0;
-    if (read_mcu_hash(&io, oldhash, &oldpresent) == 0 && oldpresent) {
-        char h[17]; fpr8(oldhash, h);
-        printf("current key hash (being replaced): %s...\n", h);
-    }
-
-    uint8_t tlv[FP_PAIR_TLV_MAX];
-    int tlvlen = fp_pair_build_tlv(psk, tlv, sizeof(tlv));
-    if (tlvlen < 0) {
-        printf("RESULT: could not build the pairing record (%d).\n", tlvlen);
-        memset(psk, 0, sizeof(psk)); fp_usb_close(&io); return 1;
-    }
-
-    fp_write_enabled = 1;                 /* open the gate only now */
-    r = fp_mcu_write(&io, tlv, (uint16_t)tlvlen);
-    fp_write_enabled = 0;                 /* close it again immediately */
-    memset(tlv, 0, sizeof(tlv));
-
-    if (r != 0) {
-        printf("\nRESULT: the write did not complete (%d).\n"
-               "The reader's firmware and calibration are untouched. Boot Windows once\n"
-               "to let its driver re-pair the reader, then everything is back to normal.\n", r);
-        memset(psk, 0, sizeof(psk)); fp_usb_close(&io); return 1;
-    }
-
-    int match = 0;
-    r = verify_key(&io, psk, &match);
-    if (r == 0 && match) {
-        if (save_key(psk) == 0) {
-            char h[17]; uint8_t kh[32]; fp_key_hash(psk, kh); fpr8(kh, h);
-            printf("\nRESULT: paired. The reader now uses the macOS key (hash %s...).\n"
-                   "Key stored at %s (root only). Snapshot: %s\n\n"
-                   "Next, confirm coexistence on your hardware:\n"
-                   "  1. Boot Windows and sign in with Windows Hello (it will re-pair).\n"
-                   "  2. Boot back to macOS and run:  sudo %s --check\n"
-                   "     MATCH   = clean coexistence, both OSes keep their own pairing.\n"
-                   "     NO MATCH = Windows took the reader; --write takes it back.\n",
-                   h, key_path(), backup, argv[0]);
-        } else {
-            printf("\nRESULT: the reader was paired, but the key could not be saved to %s.\n"
-                   "Re-run as root (sudo) so the key can be stored.\n", key_path());
-        }
-        memset(psk, 0, sizeof(psk)); fp_usb_close(&io);
-        return 0;
-    }
-
-    printf("\nRESULT: the reader did not confirm the new key (%d, match=%d).\n"
-           "This usually means the white-box key format does not match this firmware.\n"
-           "Nothing was flashed or erased. Boot Windows once to re-pair the reader and\n"
-           "restore Windows Hello, and send me this output.\n", r, match);
-    memset(psk, 0, sizeof(psk));
+    /* --write: unconditionally generate and install a new key. */
+    r = write_new_key(&io);
+    if (r == 0)
+        printf("Snapshot: %s\nNext: boot Windows (Hello re-pairs), back to macOS, then "
+               "`sudo %s --check`.\n", backup, argv[0]);
     fp_usb_close(&io);
-    return 1;
+    return r;
 }

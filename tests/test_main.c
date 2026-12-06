@@ -63,8 +63,10 @@ static void test_allowlist(void)
     /* firmware erase/flash always forbidden; FDT/POV not enabled in this build;
      * 0xE0 refused because the write gate is off here. 0x90/0x20 are allowed
      * now (sensor setup/capture). */
-    static const uint8_t forbidden[] = { 0xE0, 0xA4, 0xF0, 0xF4,
-                                         0x32, 0x34, 0x36, 0xD2 };
+    /* firmware erase/flash always forbidden; 0xD2 (POV) not enabled; 0xE0
+     * refused with the gate off. 0x90/0x20/0x32/0x34/0x36 are sensor/FDT and
+     * are allowed. */
+    static const uint8_t forbidden[] = { 0xE0, 0xA4, 0xF0, 0xF4, 0xD2 };
     mock_dev m; fp_io io;
     mock_init(&m); mock_attach(&m, &io);
     for (size_t i = 0; i < sizeof(forbidden); i++) {
@@ -520,8 +522,42 @@ static void test_capture_plaintext(void)
     CHECK(mock_saw_cmd(&m, 0x20));
 }
 
+
+static void test_fdt_classify(void)
+{
+    fp_sensor_state st;
+    static uint8_t base[FP_IMG16_BYTES], frame[FP_IMG16_BYTES];
+    memset(&st, 0, sizeof(st));
+    st.sensor_type = 12; st.w = FP_IMG_W; st.h = FP_IMG_H;
+    st.fdt_delta = 21; st.fdt_tcode = 128;
+
+    /* flat baseline ~1500 */
+    for (int i = 0; i < FP_IMG_PX; i++) { base[2*i] = (uint8_t)(1500 & 0xff); base[2*i+1] = (uint8_t)(1500 >> 8); }
+    memcpy(st.img_base, base, sizeof(base));
+
+    /* no baseline marked -> cannot judge */
+    CHECK(fp_fdt_check_finger(&st, base) == -1);
+    st.img_base_valid = 1;
+
+    /* identical frame -> void (no structured difference) */
+    memcpy(frame, base, sizeof(frame));
+    CHECK(fp_fdt_check_finger(&st, frame) == 2);
+
+    /* ridge-like structured frame: strong alternating contrast -> finger */
+    for (int r = 0; r < FP_IMG_H; r++)
+        for (int c = 0; c < FP_IMG_W; c++) {
+            int i = r * FP_IMG_W + c;
+            uint16_t v = (uint16_t)((c & 1) ? 400 : 2600);   /* big swings vs 1500 base */
+            frame[2*i] = (uint8_t)v; frame[2*i+1] = (uint8_t)(v >> 8);
+        }
+    int res = fp_fdt_check_finger(&st, frame);
+    CHECK(res == 1 || res == 3);   /* detected as a real touch (finger or bad), not void/temp */
+    CHECK(res != 2 && res != 0);
+}
+
 int main(void)
 {
+    test_fdt_classify();
     test_crc32();
     test_unpack12();
     test_imgproc_stretch();

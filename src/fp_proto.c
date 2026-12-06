@@ -28,10 +28,14 @@ int fp_cmd_allowed(uint8_t cmd)
     case 0xF4:   /* firmware finish */
         return 0;
 
-    /* Sensor runtime setup, needed to expose and capture. Not firmware and
-     * not persistent (re-sent on every init, as the Windows/Linux drivers do). */
+    /* Sensor runtime setup and finger detection, needed to expose and capture.
+     * Not firmware and not persistent (re-sent on every init, as the
+     * Windows/Linux drivers do). */
     case FP_CMD_DOWNLOAD_CONFIG:   /* 0x90 */
     case FP_CMD_SETMODE_IMAGE:     /* 0x20 */
+    case 0x32:                     /* FDT down arm */
+    case 0x34:                     /* FDT up arm */
+    case 0x36:                     /* FDT manual baseline sample */
         return 1;
 
     /* The single write command, only when a tool has opted in. */

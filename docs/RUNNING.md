@@ -70,10 +70,26 @@ Then test coexistence on your hardware:
 | (none) | dry run: snapshot + explain, write nothing |
 | `--write` | generate, write and verify the macOS pairing key |
 | `--check` | is the macOS key still the one the reader uses? |
+| `--ensure` | pair only if the reader isn't already on the macOS key (no needless re-pair) |
 | `--handshake` | open a TLS session with the stored key (proves the key works; writes nothing) |
-| `--capture` | bring the sensor up and save one image you can look at (writes nothing persistent) |
+| `--capture` | expose one frame on command and save it (direct; writes nothing persistent) |
+| `--scan` | finger-detection capture: baseline, then capture when you press (writes nothing persistent) |
 | `--backup FILE` | save a read-only snapshot and stop |
 | `-v` | print USB frames (key material redacted) |
+
+Prefer `--ensure` over `--write` for day-to-day use: `--write` always installs a
+new key (fine, but needless churn), while `--ensure` writes only when the reader
+isn't already on your macOS key.
+
+Finger-detection capture (the capture enrollment will use):
+
+```sh
+sudo ./fppair --scan | tee ~/Desktop/fppair-scan.txt
+```
+
+Keep your finger off while it samples the baseline, then press when prompted. On
+success it writes `~/Desktop/goodix-scan.pgm`. This is the finicky step; if no
+image comes back, re-run with `-v` and send the output so I can tune detection.
 
 After the handshake works, try capturing an image. Hold a finger on the reader
 while it runs:
