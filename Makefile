@@ -17,130 +17,61 @@ CXXFLAGS += -std=gnu++17 -Isrc
 BUILD := build
 
 CORE_SRC := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c
-
 PROBE_SRC := $(CORE_SRC) src/fp_usb.c src/fpprobe.c
-
-PAIR_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c 
-            src/fp_capture.c src/fp_usb.c src/fppair.c
-
-TEST_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c 
-            src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c 
-            src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c 
-            tests/mock_dev.c tests/fake_sigfm.c tests/test_main.c
+PAIR_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_usb.c src/fppair.c
+TEST_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c tests/mock_dev.c tests/fake_sigfm.c tests/test_main.c
 
 # fpmatch: C glue + SIGFM C++ (OpenCV 4)
-MATCH_C := src/fp_proto.c src/fp_tls.c src/fp_img.c src/fp_base.c 
-           src/fp_capture.c src/fp_tmpl.c src/fp_enroll.c 
-           src/fp_usb.c src/fpmatch.c
-
+MATCH_C := src/fp_proto.c src/fp_tls.c src/fp_img.c src/fp_base.c src/fp_capture.c src/fp_tmpl.c src/fp_enroll.c src/fp_usb.c src/fpmatch.c
 MATCH_OBJ := $(MATCH_C:src/%.c=$(BUILD)/%.o)
 
 # hfpd: the daemon (macOS: XPC, IOKit, PAM checkpw) + SIGFM
-DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair.c 
-            src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c 
-            src/fp_enroll.c src/fp_usb.c 
-            src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c 
-            src/daemon/hfpd_sys.c src/daemon/hfpd_secret.c src/daemon/hfpd_peer.c 
-            src/daemon/hfpd_prompt.c src/daemon/hfpd.c
-
+DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/fp_usb.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c src/daemon/hfpd_sys.c src/daemon/hfpd_secret.c src/daemon/hfpd_peer.c src/daemon/hfpd_prompt.c src/daemon/hfpd.c
 DAEMON_OBJ := $(DAEMON_C:src/%.c=$(BUILD)/%.o)
 
 HEADERS := $(wildcard src/*.h src/sigfm/*.h src/daemon/*.h tests/*.h)
-
 UNAME := $(shell uname -s)
 
 ifeq ($(UNAME),Darwin)
-
   # Homebrew dependencies
-  LIBUSB_PREFIX  ?= $(shell brew --prefix libusb 2>/dev/null)
+  LIBUSB_PREFIX ?= $(shell brew --prefix libusb 2>/dev/null)
   OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null)
-
-  USB_CFLAGS    := -I$(LIBUSB_PREFIX)/include/libusb-1.0
+  USB_CFLAGS := -I$(LIBUSB_PREFIX)/include/libusb-1.0
   CRYPTO_CFLAGS := -I$(OPENSSL_PREFIX)/include
 
   # macOS frameworks and Basic Security Module library
-  FRAMEWORKS := -lobjc -lbsm 
-                -framework IOKit 
-                -framework CoreFoundation 
-                -framework Security
+  FRAMEWORKS := -lobjc -lbsm -framework IOKit -framework CoreFoundation -framework Security
+  PROBE_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS)
+  PAIR_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS)
+  TEST_LIBS := $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a
 
-  PROBE_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a 
-                $(OPENSSL_PREFIX)/lib/libcrypto.a 
-                $(FRAMEWORKS)
-
-  PAIR_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a 
-               $(OPENSSL_PREFIX)/lib/libssl.a 
-               $(OPENSSL_PREFIX)/lib/libcrypto.a 
-               $(FRAMEWORKS)
-
-  TEST_LIBS := $(OPENSSL_PREFIX)/lib/libssl.a 
-               $(OPENSSL_PREFIX)/lib/libcrypto.a
-
-  # Explicitly use OpenCV 4.
-  # Do NOT use the default Homebrew opencv formula (OpenCV 5).
-
+  # Explicitly use OpenCV 4. Do NOT use the default Homebrew opencv formula (OpenCV 5).
   OPENCV_PREFIX ?= $(shell brew --prefix opencv@4 2>/dev/null)
-
-  # Discover the actual OpenCV header directory.
-  OPENCV_HDR := $(shell find -L "$(OPENCV_PREFIX)/include" 
-                  -type f -path '*/opencv2/opencv.hpp' 
-                  -print -quit 2>/dev/null)
-
+  OPENCV_HDR := $(shell find -L "$(OPENCV_PREFIX)/include" -type f -path '*/opencv2/opencv.hpp' -print -quit 2>/dev/null)
   OPENCV_INCROOT := $(patsubst %/opencv2/opencv.hpp,%,$(OPENCV_HDR))
-
-  # Discover the directory containing OpenCV dynamic libraries.
-  OPENCV_LIBDL := $(shell find -L "$(OPENCV_PREFIX)/lib" 
-                   -name 'libopencv_core*.dylib' 
-                   -print -quit 2>/dev/null)
-
+  OPENCV_LIBDL := $(shell find -L "$(OPENCV_PREFIX)/lib" -name 'libopencv_core*.dylib' -print -quit 2>/dev/null)
   OPENCV_LIBDIR := $(patsubst %/,%,$(dir $(OPENCV_LIBDL)))
-
   OPENCV_CFLAGS := $(if $(OPENCV_INCROOT),-I$(OPENCV_INCROOT),)
+  OPENCV_LIBS := -L$(OPENCV_LIBDIR) -lopencv_core -lopencv_imgproc -lopencv_features2d -lopencv_flann
 
-  # OpenCV 4 module names.
-  OPENCV_LIBS := -L$(OPENCV_LIBDIR) 
-                 -lopencv_core 
-                 -lopencv_imgproc 
-                 -lopencv_features2d 
-                 -lopencv_flann
-
-  MATCH_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a 
-                $(OPENSSL_PREFIX)/lib/libssl.a 
-                $(OPENSSL_PREFIX)/lib/libcrypto.a 
-                $(FRAMEWORKS) 
-                $(OPENCV_LIBS)
-
+  MATCH_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS) $(OPENCV_LIBS)
   SIGN := codesign --force --sign -
-
 else
-
   USB_CFLAGS := $(shell pkg-config --cflags libusb-1.0 2>/dev/null)
-
   CRYPTO_CFLAGS :=
-
-  PROBE_LIBS := $(shell pkg-config --libs libusb-1.0 2>/dev/null) 
-                -lcrypto -lm
-
-  PAIR_LIBS := $(shell pkg-config --libs libusb-1.0 2>/dev/null) 
-               -lssl -lcrypto -lm
-
+  PROBE_LIBS := $(shell pkg-config --libs libusb-1.0 2>/dev/null) -lcrypto -lm
+  PAIR_LIBS := $(shell pkg-config --libs libusb-1.0 2>/dev/null) -lssl -lcrypto -lm
   TEST_LIBS := -lssl -lcrypto -lm
-
   OPENCV_CFLAGS := $(shell pkg-config --cflags opencv4 2>/dev/null)
-
   OPENCV_LIBS := $(shell pkg-config --libs opencv4 2>/dev/null)
-
-  MATCH_LIBS := $(shell pkg-config --libs libusb-1.0 2>/dev/null) 
-                -lssl -lcrypto -lm $(OPENCV_LIBS)
-
+  MATCH_LIBS := $(shell pkg-config --libs libusb-1.0 2>/dev/null) -lssl -lcrypto -lm $(OPENCV_LIBS)
   SIGN := true
-
 endif
 
 # libm for image enhancement (expf/lroundf)
 PROBE_LIBS += -lm
-PAIR_LIBS  += -lm
-TEST_LIBS  += -lm
+PAIR_LIBS += -lm
+TEST_LIBS += -lm
 
 .PHONY: all test fpmatch daemon pkg clean
 
@@ -149,20 +80,17 @@ all: $(BUILD)/fpprobe $(BUILD)/fppair
 
 # fpprobe
 $(BUILD)/fpprobe: $(PROBE_SRC) $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) 
-		-o $@ $(PROBE_SRC) $(PROBE_LIBS)
+	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) -o $@ $(PROBE_SRC) $(PROBE_LIBS)
 	$(SIGN) $@
 
 # fppair
 $(BUILD)/fppair: $(PAIR_SRC) $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) 
-		-o $@ $(PAIR_SRC) $(PAIR_LIBS)
+	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) -o $@ $(PAIR_SRC) $(PAIR_LIBS)
 	$(SIGN) $@
 
 # Unit tests
 $(BUILD)/fptests: $(TEST_SRC) $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -Itests -Isrc/daemon 
-		-o $@ $(TEST_SRC) $(TEST_LIBS)
+	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -Itests -Isrc/daemon -o $@ $(TEST_SRC) $(TEST_LIBS)
 
 test: $(BUILD)/fptests
 	./$(BUILD)/fptests
@@ -170,15 +98,13 @@ test: $(BUILD)/fptests
 # Compile C source files
 $(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Isrc/daemon $(USB_CFLAGS) $(CRYPTO_CFLAGS) 
-		-c $< -o $@
+	$(CC) $(CFLAGS) -Isrc/daemon $(USB_CFLAGS) $(CRYPTO_CFLAGS) -c $< -o $@
 
 # Compile SIGFM C++ source
 $(BUILD)/sigfm.o: src/sigfm/sigfm.cpp $(HEADERS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(OPENCV_CFLAGS) 
-		-c $< -o $@
+	$(CXX) $(CXXFLAGS) $(OPENCV_CFLAGS) -c $< -o $@
 
-# Public fpmatch target
+# Public fpmatch target; the executable is build/fpmatch
 fpmatch: $(BUILD)/fpmatch
 
 # Link fpmatch
@@ -187,8 +113,7 @@ $(BUILD)/fpmatch: $(MATCH_OBJ) $(BUILD)/sigfm.o
 	$(SIGN) $@
 
 # Daemon, client, PAM module, PAM load checker (macOS)
-daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck 
-        $(BUILD)/hfp-agent $(BUILD)/HackintoshFP.so $(BUILD)/hfp-authcheck
+daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck $(BUILD)/hfp-agent $(BUILD)/HackintoshFP.so $(BUILD)/hfp-authcheck
 
 $(BUILD)/hfpd: $(DAEMON_OBJ) $(BUILD)/sigfm.o
 	$(CXX) -o $@ $(DAEMON_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS) -lpam
@@ -209,13 +134,11 @@ $(BUILD)/hfp-pamcheck: src/tools/hfp-pamcheck.c | $(BUILD)
 
 # Lock-screen agent: system frameworks only (signed with the hardened runtime in the package)
 $(BUILD)/hfp-agent: src/agent/hfp-agent.c $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/agent/hfp-agent.c 
-		-framework ApplicationServices -framework Carbon -framework CoreFoundation
+	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/agent/hfp-agent.c -framework ApplicationServices -framework Carbon -framework CoreFoundation
 
 # Authorization plugin (loaded into authorizationhost): system frameworks only
 $(BUILD)/HackintoshFP.so: src/authplugin/hfp-authplugin.c $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/daemon -fvisibility=hidden -bundle -o $@ src/authplugin/hfp-authplugin.c 
-		-framework Security -framework CoreFoundation
+	$(CC) $(CFLAGS) -Isrc/daemon -fvisibility=hidden -bundle -o $@ src/authplugin/hfp-authplugin.c -framework Security -framework CoreFoundation
 
 $(BUILD)/hfp-authcheck: src/tools/hfp-authcheck.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/tools/hfp-authcheck.c -framework Security
