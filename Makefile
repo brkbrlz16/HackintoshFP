@@ -1,4 +1,4 @@
-
+```makefile
 # HackintoshFP - tools for the Goodix 27c6:5125 reader
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
@@ -179,6 +179,9 @@ $(BUILD)/sigfm.o: src/sigfm/sigfm.cpp $(HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(OPENCV_CFLAGS) \
 		-c $< -o $@
 
+# Public fpmatch target
+fpmatch: $(BUILD)/fpmatch
+
 # Link fpmatch
 $(BUILD)/fpmatch: $(MATCH_OBJ) $(BUILD)/sigfm.o
 	$(CXX) -o $@ $(MATCH_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS)
@@ -229,3 +232,4 @@ $(BUILD):
 # Clean everything
 clean:
 	rm -rf $(BUILD) dist
+```
