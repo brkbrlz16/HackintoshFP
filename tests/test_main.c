@@ -967,8 +967,9 @@ static char g_tmp[256];
 static void make_tmp(void)
 {
     if (g_tmp[0]) return;
-    snprintf(g_tmp, sizeof(g_tmp), "/tmp/hfp-test-%d", (int)getpid());
-    mkdir(g_tmp, 0700);
+    /* a new, empty folder every run (a reused pid once found an old run's fingers here) */
+    snprintf(g_tmp, sizeof(g_tmp), "/tmp/hfp-test-XXXXXX");
+    if (!mkdtemp(g_tmp)) { perror("mkdtemp"); exit(1); }
 }
 
 static void test_store(void)

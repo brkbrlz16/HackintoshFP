@@ -62,7 +62,10 @@ static void on_event(xpc_object_t ev)
     } else if (!strcmp(e, HFP_EV_RETRY)) {
         printf("    %s\n", msg ? msg : "try again");
     } else if (!strcmp(e, HFP_EV_CALIBRATING)) {
-        printf("    (not feeling a finger - lift it completely for a second; recalibrating)\n");
+        if (msg && *msg)
+            printf("Calibrating the reader - %s...\n", msg);
+        else
+            printf("    (not feeling a finger - lift it completely for a second; recalibrating)\n");
     }
     fflush(stdout);
 }

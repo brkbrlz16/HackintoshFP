@@ -32,6 +32,7 @@
 #include "hfpd_peer.h"
 #include "hfpd_prompt.h"
 #include "hfp_settings.h"
+#include "fp_base.h"
 #include <grp.h>
 #include <spawn.h>
 #include <fcntl.h>
@@ -263,17 +264,24 @@ static void lm_update(void)
 {
     if (!hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0))
         return;
-    const char *want = LM_PASSWORD;
+    /* At the login window (after a restart) macOS already says the password is needed:
+     * show the person's own message there, not ours. */
+    const char *want = lm_original();
     uid_t u = g_console.uid;
     if (u != HFP_NO_CONSOLE_USER) {
         struct passwd *pw = getpwuid(u);
         hfp_finger f[1];
         int ready = pw && hfp_store_list(u, f, 1) > 0 && user_setting(u, HFP_SET_UNLOCK, 1) &&
                     hfp_secret_exists(pw->pw_name);
-        int ok = ready && policy_state(u) == HFP_POL_OK;
-        /* this user can't unlock by fingerprint at all: their own message (if any) instead */
-        want = !ready ? lm_original() : ok ? (time(NULL) < g_lm_miss_until ? LM_MISS : LM_NORMAL)
-                                           : LM_PASSWORD;
+        int st = ready ? policy_state(u) : HFP_POL_OK;
+        if (!ready)
+            want = lm_original();          /* can't unlock by fingerprint at all */
+        else if (st == HFP_POL_OK)
+            want = time(NULL) < g_lm_miss_until ? LM_MISS : LM_NORMAL;
+        else if (st == HFP_POL_RESTART)
+            want = lm_original();          /* macOS says this itself */
+        else
+            want = LM_PASSWORD;            /* 48 hours / too many attempts */
     }
     lm_write(want);
 }
@@ -625,6 +633,13 @@ static void run_op(op *o)
         snprintf(g_engine.dump_dir, sizeof(g_engine.dump_dir), "%s/images", HFP_LOG_DIR);
     else
         g_engine.dump_dir[0] = 0;
+    /* No saved calibration: the session about to open measures the empty reader first (well
+     * under a second). Say so, so nobody touches the reader during it. */
+    if (!g_engine.open && access(fp_base_path(), F_OK) != 0) {
+        hfp_event ev = { .ev = HFP_EV_CALIBRATING, .message = "keep your finger off the reader" };
+        if (o->kind != OP_WAKE) ev_cb(o, &ev);
+        logf_("calibrating the reader (no saved calibration) - finger off, please");
+    }
     if (o->kind == OP_WAKE) {
         g_engine.press_quiet_ms = 30000;
         r = hfp_engine_wait_touch(&g_engine, o->timeout, NULL, NULL);
