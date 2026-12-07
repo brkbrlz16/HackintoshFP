@@ -156,6 +156,30 @@ jobs:
             exit 1
           fi
 
+          # switches (0.13): per-user ones need a stored password to turn on
+          hfpctl settings | tee /tmp/settings.txt
+          grep -q '^unlock.*: on' /tmp/settings.txt
+          grep -q '^autofill.*: off' /tmp/settings.txt
+          hfpctl set unlock off
+          hfpctl settings | grep -q '^unlock.*: off'
+          if hfpctl set autofill on; then
+            echo "autofill should need a stored password"
+            exit 1
+          fi
+          hfpctl set unlock off
+
+          # lock-screen message: takes over, then gives the person's own text back
+          LW=/Library/Preferences/com.apple.loginwindow
+          sudo defaults write "$LW" LoginwindowText "CI hello"
+          sudo hfpctl set lock-message on
+          sleep 3
+          hfpctl settings | grep -q '^lock-screen message.*: on'
+          sudo defaults read "$LW" LoginwindowText || true
+          sudo hfpctl set lock-message off
+          sleep 1
+          test "$(sudo defaults read "$LW" LoginwindowText)" = "CI hello"
+          sudo defaults delete "$LW" LoginwindowText
+
       - name: Lock-screen agent and admin dialogs (real authd, no reader)
         run: |
           AA=/usr/local/hack-touchid/HFPAgent.app
