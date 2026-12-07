@@ -90,7 +90,13 @@ jobs:
             || true
 
       - name: Build fpmatch
-        run: make fpmatch
+        run: |
+          make fpmatch
+
+          echo "Checking generated executable:"
+          ls -lah build/fpmatch
+          file build/fpmatch
+          test -x build/fpmatch
 
       - name: Build the daemon, client and sudo module
         run: |
@@ -119,23 +125,36 @@ jobs:
           sudo launchctl print system/org.hackintoshfp.hfpd | head -20
           hfpctl status
           hfpctl list
-          # nothing enrolled (and no password used since this boot): must answer, not hang
-          if hfpctl verify -t 5; then echo "verify should fail here"; exit 1; fi
-          # no reader on the runner: repair must fail cleanly, not hang
-          if sudo hfpctl repair; then echo "repair should fail without a reader"; exit 1; fi
-          # the sudo_local edit, in a scratch folder
-          T="$(mktemp -d)"; echo "auth include sudo_local" > "$T/sudo"
+
+          if hfpctl verify -t 5; then
+            echo "verify should fail here"
+            exit 1
+          fi
+
+          if sudo hfpctl repair; then
+            echo "repair should fail without a reader"
+            exit 1
+          fi
+
+          T="$(mktemp -d)"
+          echo "auth include sudo_local" > "$T/sudo"
           HFP_PAM_DIR="$T" HFP_SKIP_LOAD_CHECK=1 hfp-sudo enable
           HFP_PAM_DIR="$T" hfp-sudo status | grep -q '^on'
           grep -q 'pam_hfp\.so' "$T/sudo_local"
           HFP_PAM_DIR="$T" hfp-sudo disable
-          if grep -q 'pam_hfp\.so' "$T/sudo_local"; then exit 1; fi
-          # the real one (refused if /usr/local isn't root-owned on this runner)
+
+          if grep -q 'pam_hfp\.so' "$T/sudo_local"; then
+            exit 1
+          fi
+
           ls -ld /usr/local /usr/local/hack-touchid /usr/local/hack-touchid/lib
           { sudo hfp-sudo enable && sudo hfp-sudo disable; } \
             || echo "(real enable refused on this runner - see the owners above)"
-          # stored password: none yet
-          if hfpctl password check; then echo "no password should be stored"; exit 1; fi
+
+          if hfpctl password check; then
+            echo "no password should be stored"
+            exit 1
+          fi
 
       - name: Lock-screen agent and admin dialogs (real authd, no reader)
         run: |
@@ -145,6 +164,7 @@ jobs:
           codesign -dr - "$AA" 2>&1 | tee /dev/stderr | grep -q 'certificate leaf' \
             || echo "(agent kept its ad-hoc signature on this runner)"
           "$AA/Contents/MacOS/hfp-agent" --version
+
           CU="$(stat -f %u /dev/console)"
           [ "$CU" != 0 ] && sudo launchctl print "gui/$CU/org.hackintoshfp.agent" | head -15 || true
 
@@ -154,32 +174,51 @@ jobs:
           sudo hfp-admin selftest | tee /tmp/selftest.txt
           grep -q 'selftest: ok' /tmp/selftest.txt
 
-          # a throwaway admin-password right: enable, check the chain falls back, disable
           CIR=org.hackintoshfp.citest
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
             '<plist version="1.0"><dict><key>class</key><string>user</string><key>group</key><string>admin</string>' \
             '<key>shared</key><false/><key>timeout</key><integer>0</integer>' \
             '<key>comment</key><string>HackintoshFP CI test right</string></dict></plist>' > /tmp/citest.plist
+
           sudo security authorizationdb write "$CIR" < /tmp/citest.plist
           sudo hfp-admin enable "$CIR"
           sudo security authorizationdb read "$CIR" | grep -q '<string>org.hackintoshfp.fingerprint</string>'
-          # fingerprint rule -> plugin -> hfpd (no reader, no fingers) -> deny -> original rule ->
-          # no UI allowed -> denied (1). 2 would mean the password fallback is broken.
+
           set +e
           sudo perl -e 'alarm 60; exec @ARGV' /usr/local/hack-touchid/bin/hfp-authcheck "$CIR"
           rc=$?
           set -e
-          echo "authcheck exit $rc"; [ "$rc" = 1 ]
+
+          echo "authcheck exit $rc"
+          [ "$rc" = 1 ]
+
           hfp-admin status | grep -q "on   $CIR"
           sudo hfp-admin disable
-          if sudo security authorizationdb read "$CIR" | grep -q org.hackintoshfp.fingerprint; then exit 1; fi
+
+          if sudo security authorizationdb read "$CIR" | grep -q org.hackintoshfp.fingerprint; then
+            exit 1
+          fi
+
           sudo security authorizationdb remove "$CIR"
 
           sudo cat /Library/Logs/HackintoshFP/hfpd.log
           sudo /usr/local/hack-touchid/bin/hfp-uninstall
+
           test ! -e /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
           test ! -e "$PLUG"
+
+      - name: Verify standalone binaries
+        run: |
+          echo "Build directory:"
+          ls -lah build/
+
+          for binary in fpprobe fppair fpmatch; do
+            test -x "build/$binary" || {
+              echo "ERROR: build/$binary is missing!"
+              exit 1
+            }
+          done
 
       - name: Package
         run: |
