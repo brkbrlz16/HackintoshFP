@@ -13,6 +13,7 @@
 #include "fp_tls.h"
 #include "fp_img.h"
 #include "fp_capture.h"
+#include "fp_base.h"
 #include "fp_tmpl.h"
 #include "fp_enroll.h"
 #include "mock_dev.h"
@@ -724,9 +725,242 @@ static void test_sigfm_pipeline(void)
     CHECK(umax - umin <= 2);
 }
 
+
+/* ---- 0.10: learned template areas, saved baseline, self-healing capture ---- */
+
+static void test_tmpl_learned(void)
+{
+    fp_tmpl t, u;
+    uint8_t blob[16];
+    fp_tmpl_init(&t);
+    for (int i = 0; i < 3; i++) { memset(blob, 0x10 + i, sizeof(blob)); CHECK(fp_tmpl_add(&t, blob, 16) == 0); }
+    /* fill the learned slots, then one more: the oldest learned one goes */
+    for (int i = 0; i < FP_TMPL_MAX_LEARNED + 1; i++) {
+        memset(blob, 0x80 + i, sizeof(blob));
+        CHECK(fp_tmpl_add_learned(&t, blob, 16) == 0);
+    }
+    CHECK(fp_tmpl_count_learned(&t) == FP_TMPL_MAX_LEARNED);
+    CHECK(t.count == 3 + FP_TMPL_MAX_LEARNED);
+    for (int i = 0; i < 3; i++) CHECK(!t.learned[i] && t.blob[i][0] == 0x10 + i);   /* enrolled kept */
+    CHECK(t.learned[3] && t.blob[3][0] == 0x81);                                    /* 0x80 dropped */
+    CHECK(t.blob[t.count - 1][0] == 0x80 + FP_TMPL_MAX_LEARNED);
+
+    /* v2 round trip keeps the kinds */
+    uint8_t *buf; size_t len;
+    CHECK(fp_tmpl_serialize(&t, &buf, &len) == 0);
+    CHECK(fp_tmpl_parse(buf, len, &u) == 0);
+    CHECK(u.count == t.count && fp_tmpl_count_learned(&u) == FP_TMPL_MAX_LEARNED);
+    CHECK(!u.learned[0] && u.learned[3]);
+    fp_tmpl_free(&u);
+    CHECK(fp_tmpl_parse(buf, len - 1, &u) != 0);
+    free(buf);
+
+    /* a version-1 file (no flags) still loads, as all enrolled */
+    uint8_t v1[12 + 4 + 5] = { 'H','T','F','P', 1,0,0,0, 1,0,0,0, 5,0,0,0, 1,2,3,4,5 };
+    CHECK(fp_tmpl_parse(v1, sizeof(v1), &u) == 0);
+    CHECK(u.count == 1 && u.blob_len[0] == 5 && !u.learned[0]);
+    fp_tmpl_free(&u);
+    /* absurd count rejected before allocating */
+    uint8_t big[12] = { 'H','T','F','P', 2,0,0,0, 0xFF,0xFF,0,0 };
+    CHECK(fp_tmpl_parse(big, sizeof(big), &u) != 0);
+
+    /* enrolled slots are capped separately from learned ones */
+    fp_tmpl_free(&t); fp_tmpl_init(&t);
+    for (int i = 0; i < FP_TMPL_MAX_ENROLLED; i++) CHECK(fp_tmpl_add(&t, blob, 16) == 0);
+    CHECK(fp_tmpl_add(&t, blob, 16) != 0);
+    CHECK(fp_tmpl_add_learned(&t, blob, 16) == 0);
+    fp_tmpl_free(&t);
+}
+
+static void test_verify_learn(void)
+{
+    fp_tmpl t;
+    uint8_t a[FP_IMG_PX], b[FP_IMG_PX];
+    int learned = -1;
+    fill_img(a, 1); fill_img(b, 77);
+    fp_tmpl_init(&t);
+    CHECK(fp_enroll_add_image(&t, a, FP_IMG_W, FP_IMG_H) >= FP_ENROLL_MIN_KEYPOINTS);
+    /* strong match, below the duplicate cut-off: learned */
+    CHECK(fp_verify_learn(&t, a, FP_IMG_W, FP_IMG_H, 10, 25, &learned) == 20);
+    CHECK(learned == 1 && t.count == 2 && fp_tmpl_count_learned(&t) == 1);
+    /* a near-copy of what's stored adds nothing */
+    CHECK(fp_verify_learn(&t, a, FP_IMG_W, FP_IMG_H, 10, 20, &learned) == 20);
+    CHECK(learned == 0 && t.count == 2);
+    /* learning off */
+    CHECK(fp_verify_learn(&t, a, FP_IMG_W, FP_IMG_H, 0, 25, &learned) == 20);
+    CHECK(learned == 0 && t.count == 2);
+    /* a non-match is never learned */
+    CHECK(fp_verify_learn(&t, b, FP_IMG_W, FP_IMG_H, 10, 25, &learned) < 10);
+    CHECK(learned == 0 && t.count == 2);
+    fp_tmpl_free(&t);
+    /* env: learning off, and a learn floor below the accept threshold is raised */
+    setenv("GOODIX_LEARN", "0", 1);
+    CHECK(fp_learn_min_score() == 0);
+    unsetenv("GOODIX_LEARN");
+    setenv("GOODIX_LEARN_MIN_SCORE", "1", 1);
+    CHECK(fp_learn_min_score() == fp_sigfm_threshold());
+    unsetenv("GOODIX_LEARN_MIN_SCORE");
+    CHECK(fp_learn_min_score() == FP_LEARN_DEFAULT_MIN);
+    CHECK(fp_sigfm_threshold() == 20);
+}
+
+static void test_base_store(void)
+{
+    static fp_sensor_state st, back;
+    static uint8_t buf[FP_BASE_FILE_BYTES + 8];
+    uint8_t otp[64], otp2[64];
+    for (int i = 0; i < 64; i++) { otp[i] = (uint8_t)(i * 3); otp2[i] = otp[i]; }
+    otp2[17] ^= 1;
+    memset(&st, 0, sizeof(st));
+    CHECK(fp_base_serialize(&st, 0x2504, otp, 64, buf, sizeof(buf)) < 0);   /* nothing to save */
+    for (int i = 0; i < 12; i++) st.down_base[i] = (uint8_t)(0x40 + i);
+    for (int i = 0; i < FP_IMG16_BYTES; i++) st.img_base[i] = (uint8_t)(i * 13);
+    st.base_valid = st.img_base_valid = 1;
+    int n = fp_base_serialize(&st, 0x2504, otp, 64, buf, sizeof(buf));
+    CHECK(n == FP_BASE_FILE_BYTES);
+    memset(&back, 0, sizeof(back));
+    CHECK(fp_base_parse(buf, (size_t)n, 0x2504, otp, 64, &back) == 0);
+    CHECK(back.base_valid && back.img_base_valid && back.base_proven && !back.base_dirty);
+    CHECK(memcmp(back.down_base, st.down_base, 12) == 0);
+    CHECK(memcmp(back.img_base, st.img_base, FP_IMG16_BYTES) == 0);
+    memset(&back, 0, sizeof(back));
+    CHECK(fp_base_parse(buf, (size_t)n, 0x2505, otp, 64, &back) == -2);    /* other chip */
+    CHECK(fp_base_parse(buf, (size_t)n, 0x2504, otp2, 64, &back) == -2);   /* other reader */
+    CHECK(!back.base_valid);
+    CHECK(fp_base_parse(buf, (size_t)n - 1, 0x2504, otp, 64, &back) == -1);
+    buf[0] ^= 0xFF;
+    CHECK(fp_base_parse(buf, (size_t)n, 0x2504, otp, 64, &back) == -1);
+}
+
+/* Pack a row-major 80x64 12-bit image into the reader's wire format. */
+static uint16_t pack_image(const uint16_t *px16, uint8_t *data /* >= 7689 */)
+{
+    uint8_t *p = data + 5;
+    memset(data, 0, 5);
+    for (unsigned g = 0; g < FP_IMG_PX / 4; g++) {
+        uint16_t v[4];
+        for (int t = 0; t < 4; t++) {
+            unsigned k = g * 4 + (unsigned)t;
+            v[t] = px16[k / 64 + 80 * (k % 64)] & 0xFFF;
+        }
+        uint8_t *o = p + g * 6;
+        o[1] = (uint8_t)v[0];
+        o[0] = (uint8_t)((v[0] >> 8) | ((v[1] & 0xF) << 4));
+        o[3] = (uint8_t)(v[1] >> 4);
+        o[2] = (uint8_t)v[2];
+        o[5] = (uint8_t)((v[2] >> 8) | ((v[3] & 0xF) << 4));
+        o[4] = (uint8_t)(v[3] >> 4);
+    }
+    uint32_t c = fp_crc32_mpeg2(p, FP_PACKED_BYTES, 0xFFFFFFFFu);
+    uint8_t *crc = p + FP_PACKED_BYTES;
+    crc[0] = (uint8_t)(c >> 8); crc[1] = (uint8_t)c;
+    crc[2] = (uint8_t)(c >> 24); crc[3] = (uint8_t)(c >> 16);
+    return (uint16_t)(5 + FP_PACKED_BYTES + 4);
+}
+
+static int notes[16], nnotes;
+static void rec_note(void *ctx, int n) { (void)ctx; if (nnotes < 16) notes[nnotes++] = n; }
+
+static void stage_images(mock_dev *m)
+{
+    static uint16_t flat[FP_IMG_PX], ridges[FP_IMG_PX];
+    static uint8_t data[7689];
+    for (int r = 0; r < FP_IMG_H; r++)
+        for (int c = 0; c < FP_IMG_W; c++) {
+            flat[r * FP_IMG_W + c] = 1500;
+            ridges[r * FP_IMG_W + c] = (c & 1) ? 400 : 2600;
+        }
+    uint8_t exp[FP_IMG16_BYTES];
+    uint16_t n = pack_image(ridges, data);
+    /* the packer is the exact inverse of the unpacker */
+    fp_unpack12_transpose(data + 5, FP_PACKED_BYTES, exp);
+    CHECK((exp[0] | (exp[1] << 8)) == 2600 && (exp[2] | (exp[3] << 8)) == 400);
+    memcpy(m->img_payload, data, n); m->img_payload_len = n;
+    n = pack_image(flat, data);
+    memcpy(m->base_payload, data, n); m->base_payload_len = n;
+}
+
+static void test_capture_press_recovers(void)
+{
+    static mock_dev m; fp_io io; static fp_sensor_state st;
+    static uint8_t img[FP_IMG16_BYTES];
+    uint16_t size = 0;
+    mock_init(&m); mock_attach(&m, &io);
+    stage_images(&m);
+    m.manual_sample = 1;
+    /* Start from a "poisoned" baseline: the first arm never reports the press
+     * (as when a finger rested on the reader at start-up); after the capture
+     * recalibrates, the next arm does. */
+    memset(&st, 0, sizeof(st));
+    st.sensor_type = 12; st.w = FP_IMG_W; st.h = FP_IMG_H; st.fdt_delta = 21; st.fdt_tcode = 128;
+    CHECK(fp_fdt_recalibrate(NULL, &io, &st, NULL, NULL) == 0);
+    CHECK(st.base_valid && st.img_base_valid && !st.base_proven);
+    m.down_on_arm = 2;
+    nnotes = 0;
+    long t0 = now_ms();
+    int r = fp_capture_press(NULL, &io, &st, img, &size, 8000, 400, rec_note, NULL);
+    CHECK(r == 0 && size == FP_IMG16_BYTES);
+    CHECK(now_ms() - t0 < 4000);
+    CHECK(nnotes >= 2 && notes[0] == FP_NOTE_NO_FINGER && notes[nnotes - 1] == FP_NOTE_READY);
+    CHECK(m.arms == 2 && mock_saw_cmd(&m, 0x36));
+    CHECK(st.base_proven && st.base_dirty);            /* proven clean: worth saving */
+    CHECK((img[0] | (img[1] << 8)) == 2600);
+
+    /* A trusted, saved baseline captures on the first arm with no notes. */
+    mock_init(&m); mock_attach(&m, &io); stage_images(&m);
+    m.manual_sample = 1; m.down_on_arm = 1;
+    st.base_dirty = 0; nnotes = 0;
+    CHECK(fp_capture_press(NULL, &io, &st, img, &size, 8000, 400, rec_note, NULL) == 0);
+    CHECK(nnotes == 0 && m.arms == 1 && !st.base_dirty);
+}
+
+static void test_capture_press_gives_up(void)
+{
+    static mock_dev m; fp_io io; static fp_sensor_state st;
+    static uint8_t img[FP_IMG16_BYTES];
+    uint16_t size = 0;
+
+    /* nobody ever presses: returns on time, never hangs */
+    mock_init(&m); mock_attach(&m, &io); stage_images(&m);
+    m.manual_sample = 1;
+    memset(&st, 0, sizeof(st));
+    st.w = FP_IMG_W; st.h = FP_IMG_H; st.fdt_delta = 21; st.fdt_tcode = 128;
+    CHECK(fp_fdt_recalibrate(NULL, &io, &st, NULL, NULL) == 0);
+    long t0 = now_ms();
+    nnotes = 0;
+    CHECK(fp_capture_press(NULL, &io, &st, img, &size, 4500, 600, rec_note, NULL) == -2);
+    CHECK(now_ms() - t0 < 6000);
+    CHECK(nnotes >= 1 && notes[0] == FP_NOTE_NO_FINGER);
+    CHECK(!st.base_proven);
+
+    /* the reader keeps firing on empty frames (stale baseline): rejects are
+     * reported and the baseline retaken, not looped on forever */
+    mock_init(&m); mock_attach(&m, &io); stage_images(&m);
+    m.manual_sample = 1; m.down_on_arm = 1; m.down_every_arm = 1;
+    memcpy(m.img_payload, m.base_payload, m.base_payload_len);   /* "finger" frame is empty */
+    m.img_payload_len = m.base_payload_len;
+    nnotes = 0; t0 = now_ms();
+    CHECK(fp_capture_press(NULL, &io, &st, img, &size, 4500, 600, rec_note, NULL) == -2);
+    CHECK(now_ms() - t0 < 6000);
+    CHECK(nnotes >= 1 && notes[0] == FP_NOTE_REJECTS);
+
+    /* a finger stays on the reader through a recalibration: reported, not hung */
+    mock_init(&m); mock_attach(&m, &io);
+    m.stream_irq = 0x2;
+    nnotes = 0; t0 = now_ms();
+    CHECK(fp_fdt_recalibrate(NULL, &io, &st, rec_note, NULL) == -2);
+    CHECK(now_ms() - t0 < 30000);
+    CHECK(nnotes == 4 && notes[0] == FP_NOTE_FINGER_ON);
+}
+
 int main(void)
 {
     test_no_hang_with_finger_on();
+    test_tmpl_learned();
+    test_verify_learn();
+    test_base_store();
+    test_capture_press_recovers();
+    test_capture_press_gives_up();
     test_sigfm_pipeline();
     test_enroll_duplicate();
     test_wait_finger_up();

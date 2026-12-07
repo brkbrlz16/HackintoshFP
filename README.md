@@ -14,7 +14,7 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 2a. `fppair --handshake`: TLS 1.2 PSK session (Mac as server) | **this build** |
 | 2b. `fppair --capture`: sensor bring-up + one 80x64 image (direct exposure) | **this build** |
 | 2c. `fppair --scan`: finger-detection capture + baseline | **this build** |
-| 3. `fpmatch` enroll + match (SIGFM/OpenCV 4) | working; 0.8 fixes enrollment coverage |
+| 3. `fpmatch` enroll + match (SIGFM/OpenCV 4) | working; 0.10 adds saved calibration, two-round enrollment and learning |
 | 4. macOS integration + auto-repair helper (`--ensure` done) | later |
 | 2. Finger detection and image capture (80x64) | |
 | 3. Enrollment and matching | |

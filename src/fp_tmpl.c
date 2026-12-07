@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include "fp_tmpl.h"
 
 #define MAGIC 0x50465448u    /* "HTFP" LE */
@@ -20,9 +21,22 @@ void fp_tmpl_free(fp_tmpl *t)
     memset(t, 0, sizeof(*t));
 }
 
-int fp_tmpl_add(fp_tmpl *t, const uint8_t *blob, int len)
+int fp_tmpl_count_learned(const fp_tmpl *t)
 {
-    if (t->count >= FP_TMPL_MAX_BLOBS || len <= 0)
+    int n = 0;
+    for (int i = 0; i < t->count; i++)
+        n += t->learned[i] ? 1 : 0;
+    return n;
+}
+
+static int add_kind(fp_tmpl *t, const uint8_t *blob, int len, int learned)
+{
+    if (len <= 0 || t->count >= FP_TMPL_MAX_BLOBS)
+        return -1;
+    int enrolled = t->count - fp_tmpl_count_learned(t);
+    if (!learned && enrolled >= FP_TMPL_MAX_ENROLLED)
+        return -1;
+    if (learned && t->count - enrolled >= FP_TMPL_MAX_LEARNED)
         return -1;
     uint8_t *c = malloc((size_t)len);
     if (!c)
@@ -30,8 +44,36 @@ int fp_tmpl_add(fp_tmpl *t, const uint8_t *blob, int len)
     memcpy(c, blob, (size_t)len);
     t->blob[t->count] = c;
     t->blob_len[t->count] = len;
+    t->learned[t->count] = learned ? 1 : 0;
     t->count++;
     return 0;
+}
+
+int fp_tmpl_add(fp_tmpl *t, const uint8_t *blob, int len)
+{
+    return add_kind(t, blob, len, 0);
+}
+
+int fp_tmpl_add_learned(fp_tmpl *t, const uint8_t *blob, int len)
+{
+    if (len <= 0)
+        return -1;
+    if (fp_tmpl_count_learned(t) >= FP_TMPL_MAX_LEARNED) {
+        int oldest = -1;                 /* learned blobs are kept in age order */
+        for (int i = 0; i < t->count; i++)
+            if (t->learned[i]) { oldest = i; break; }
+        if (oldest < 0)
+            return -1;
+        free(t->blob[oldest]);
+        for (int i = oldest; i + 1 < t->count; i++) {
+            t->blob[i] = t->blob[i + 1];
+            t->blob_len[i] = t->blob_len[i + 1];
+            t->learned[i] = t->learned[i + 1];
+        }
+        t->count--;
+        t->blob[t->count] = NULL; t->blob_len[t->count] = 0; t->learned[t->count] = 0;
+    }
+    return add_kind(t, blob, len, 1);
 }
 
 static void put32(uint8_t *o, uint32_t v)
@@ -47,13 +89,14 @@ int fp_tmpl_serialize(const fp_tmpl *t, uint8_t **out, size_t *outlen)
 {
     size_t n = 12;
     for (int i = 0; i < t->count; i++)
-        n += 4 + (size_t)t->blob_len[i];
+        n += 8 + (size_t)t->blob_len[i];
     uint8_t *b = malloc(n);
     if (!b)
         return -1;
-    put32(b, MAGIC); put32(b + 4, 1); put32(b + 8, (uint32_t)t->count);
+    put32(b, MAGIC); put32(b + 4, 2); put32(b + 8, (uint32_t)t->count);
     size_t o = 12;
     for (int i = 0; i < t->count; i++) {
+        put32(b + o, t->learned[i] ? 1u : 0u); o += 4;
         put32(b + o, (uint32_t)t->blob_len[i]); o += 4;
         memcpy(b + o, t->blob[i], (size_t)t->blob_len[i]); o += t->blob_len[i];
     }
@@ -64,15 +107,25 @@ int fp_tmpl_serialize(const fp_tmpl *t, uint8_t **out, size_t *outlen)
 int fp_tmpl_parse(const uint8_t *buf, size_t len, fp_tmpl *t)
 {
     fp_tmpl_init(t);
-    if (len < 12 || get32(buf) != MAGIC || get32(buf + 4) != 1)
+    if (len < 12 || get32(buf) != MAGIC)
+        return -1;
+    uint32_t ver = get32(buf + 4);
+    if (ver != 1 && ver != 2)
         return -1;
     uint32_t count = get32(buf + 8);
+    if (count > FP_TMPL_MAX_BLOBS)
+        return -1;
     size_t o = 12;
     for (uint32_t i = 0; i < count; i++) {
-        if (o + 4 > len) { fp_tmpl_free(t); return -1; }
+        uint32_t flags = 0;
+        if (ver == 2) {
+            if (len - o < 4) { fp_tmpl_free(t); return -1; }
+            flags = get32(buf + o); o += 4;
+        }
+        if (len - o < 4) { fp_tmpl_free(t); return -1; }
         uint32_t bl = get32(buf + o); o += 4;
-        if (bl == 0 || o + bl > len) { fp_tmpl_free(t); return -1; }
-        if (fp_tmpl_add(t, buf + o, (int)bl) != 0) { fp_tmpl_free(t); return -1; }
+        if (bl == 0 || bl > len - o) { fp_tmpl_free(t); return -1; }
+        if (add_kind(t, buf + o, (int)bl, (int)(flags & 1)) != 0) { fp_tmpl_free(t); return -1; }
         o += bl;
     }
     return 0;
@@ -118,13 +171,23 @@ int fp_tmpl_save(const char *name, const fp_tmpl *t)
     uint8_t *buf; size_t len;
     if (fp_tmpl_serialize(t, &buf, &len) != 0)
         return -1;
-    char path[600];
+    char path[600], tmp[640];
     name_path(name, path, sizeof(path));
-    FILE *f = fopen(path, "wb");
-    int ok = f && fwrite(buf, 1, len, f) == len;
-    if (f) fclose(f);
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    /* Write a new file (root-only from the start), then swap it in, so a
+     * crash mid-write never leaves a damaged template behind. */
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int ok = fd >= 0;
+    size_t off = 0;
+    while (ok && off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w <= 0) ok = 0; else off += (size_t)w;
+    }
+    if (fd >= 0) { if (ok && fsync(fd) != 0) ok = 0; close(fd); }
     free(buf);
-    if (ok) chmod(path, 0600);
+    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (!ok) unlink(tmp);
     return ok ? 0 : -1;
 }
 

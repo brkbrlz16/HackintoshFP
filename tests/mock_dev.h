@@ -34,8 +34,15 @@ typedef struct mock_dev {
     int      ncmds;
     int      writes;
     uint16_t stream_irq;      /* nonzero: endless FDT events with this IrqStatus */
-    uint8_t  img_payload[8192];
+    uint8_t  img_payload[8192];       /* image while a finger is down */
     uint16_t img_payload_len;
+    uint8_t  base_payload[8192];      /* image with no finger (if set) */
+    uint16_t base_payload_len;
+    int      manual_sample;           /* answer 0x36 with a 0x100 sample event */
+    int      down_on_arm;             /* nonzero: the Nth 0x32 arm reports a finger */
+    int      arms;                    /* 0x32 finger-down arms seen */
+    int      down_every_arm;          /* every arm from down_on_arm on reports a finger */
+    int      finger_down;             /* internal: next 0x20 returns img_payload */
 
     /* internals */
     uint8_t  tx[4096];

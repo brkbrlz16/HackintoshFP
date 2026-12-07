@@ -7,9 +7,16 @@
  *
  * File format (little-endian):
  *   magic "HTFP"  u32
- *   version       u32 (1)
+ *   version       u32 (2; version 1 files still load)
  *   count         u32
- *   repeated count times: len u32, bytes[len]
+ *   repeated count times:
+ *     v1: len u32, bytes[len]
+ *     v2: flags u32 (bit 0 = learned), len u32, bytes[len]
+ *
+ * Blobs come in two kinds. Enrolled blobs are the presses taken during
+ * enrollment and are never dropped. Learned blobs are verify captures that
+ * matched strongly and covered a new part of the finger (Touch ID does the
+ * same); at most FP_TMPL_MAX_LEARNED are kept, the oldest replaced first.
  */
 #ifndef FP_TMPL_H
 #define FP_TMPL_H
@@ -17,18 +24,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FP_TMPL_MAX_BLOBS 32
+#define FP_TMPL_MAX_ENROLLED 32
+#define FP_TMPL_MAX_LEARNED  16
+#define FP_TMPL_MAX_BLOBS    (FP_TMPL_MAX_ENROLLED + FP_TMPL_MAX_LEARNED)
 
 typedef struct {
     int      count;
     uint8_t *blob[FP_TMPL_MAX_BLOBS];
     int      blob_len[FP_TMPL_MAX_BLOBS];
+    uint8_t  learned[FP_TMPL_MAX_BLOBS];
 } fp_tmpl;
 
 void fp_tmpl_init(fp_tmpl *t);
 void fp_tmpl_free(fp_tmpl *t);
-/* Append a copy of one blob. 0 ok, <0 if full or OOM. */
+/* Append a copy of one enrolled blob. 0 ok, <0 if full or OOM. */
 int  fp_tmpl_add(fp_tmpl *t, const uint8_t *blob, int len);
+/* Append a copy of one learned blob, dropping the oldest learned blob first
+ * if FP_TMPL_MAX_LEARNED are already kept. 0 ok, <0 on error. */
+int  fp_tmpl_add_learned(fp_tmpl *t, const uint8_t *blob, int len);
+int  fp_tmpl_count_learned(const fp_tmpl *t);
 
 /* Serialize/parse the container (no file I/O). Caller frees *out (malloc). */
 int  fp_tmpl_serialize(const fp_tmpl *t, uint8_t **out, size_t *outlen);

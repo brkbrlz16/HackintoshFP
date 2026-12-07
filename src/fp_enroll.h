@@ -14,9 +14,17 @@
 /* Minimum SIFT keypoints for a capture to be worth enrolling. */
 #define FP_ENROLL_MIN_KEYPOINTS 8
 
-/* Default geometric-match score to accept a verify. Tunable per hardware via
- * GOODIX_SIGFM_SCORE_THRESHOLD. */
-#define FP_SIGFM_DEFAULT_THRESHOLD 8
+/* Default geometric-match score to accept a verify (Rockytkg's calibrated
+ * value). Tunable per hardware via GOODIX_SIGFM_SCORE_THRESHOLD. Other
+ * fingers and unenrolled areas score 0. */
+#define FP_SIGFM_DEFAULT_THRESHOLD 20
+
+/* Learning: a verify that scores at least this much is trusted enough to be
+ * added to the template when it also shows a new part of the finger (it scores
+ * below the enrollment duplicate cut-off). GOODIX_LEARN_MIN_SCORE overrides;
+ * GOODIX_LEARN=0 turns learning off. */
+#define FP_LEARN_DEFAULT_MIN 150
+int fp_learn_min_score(void);   /* 0 = learning disabled */
 
 /* Extract SIGFM features from an 8-bit w*h image and append them to t.
  * Returns the keypoint count (>=0), or <0 on error. If the keypoint count is
@@ -41,6 +49,13 @@ int fp_enroll_dup_threshold(void);
 /* Best SIGFM match score of a probe image against every blob in t.
  * Returns the score (>=0), or <0 on error. */
 int fp_verify_image(const fp_tmpl *t, const uint8_t *gray8, int w, int h);
+
+/* Verify, and learn: score the probe against t; if the best score reaches
+ * learn_min (> 0) but stays below dup_score, add the probe to t as a learned
+ * blob and set *learned = 1 (the caller saves t). Returns the best score
+ * (>= 0) or < 0 on error. */
+int fp_verify_learn(fp_tmpl *t, const uint8_t *gray8, int w, int h,
+                    int learn_min, int dup_score, int *learned);
 
 /* The accept threshold (env override applied). */
 int fp_sigfm_threshold(void);

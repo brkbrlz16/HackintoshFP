@@ -98,33 +98,56 @@ OpenCV, which is why the download includes a `libs/` folder next to it - keep
 them together. Templates store SIGFM features only, never raw images.
 
 ```sh
-sudo ./fpmatch --enroll index          # 12 presses for finger "index" (-n to change)
+sudo ./fpmatch --enroll index          # 20 presses in two rounds (-n to change, max 32)
 sudo ./fpmatch --verify                # press once; matches against all fingers
 sudo ./fpmatch --list
 sudo ./fpmatch --delete index
+sudo ./fpmatch --recalibrate           # retake the no-finger baseline (rarely needed)
 ```
 
-During enrollment, lift your finger completely when told to, and shift it a
-little each time (left/right/up/down, tip, sides): the sensor is only 80x64,
-so the template needs several overlapping views of the finger. A press in the
-same spot as an earlier one is rejected ("same spot as before") and doesn't
-count. That cut-off is `GOODIX_ENROLL_DUP_SCORE` (default 2000).
+**Calibration.** The reader only notices a finger relative to a no-finger
+reading. The first run takes one ("Calibrating - keep your finger OFF the
+reader") and saves it to `/usr/local/hack-touchid/baseline.bin` once a real
+press has proven it clean. After that there's no "keep your finger off" step:
+just press, like Touch ID. If a finger was resting on the reader while the
+baseline was taken, presses can't register; after 8 seconds without feeling a
+finger `fpmatch` says so, retakes the baseline, and keeps waiting, so it never
+just sits there. The same happens if the reader keeps triggering on empty
+frames.
 
-`--verify` gives you up to 3 presses (lift between them), like Touch ID's
-retries. Images are prepared the same way as Rockytkg's driver: the no-finger
-baseline is subtracted and the background flattened before matching. Templates
-enrolled with 0.8 or earlier were made without that, so re-enroll after
-updating. To compare, `GOODIX_IMGPROC_BASELINE=0` / `GOODIX_IMGPROC_FLATFIELD=0`
-switch those steps off.
+**Enrollment** has two rounds, like Touch ID: first the middle of the
+fingertip, then ("adjust your grip") its edges and tip. Lift completely between
+presses and move a little each time: the sensor is only 80x64 pixels (about
+4 x 3 mm), so the template is a patchwork of small views. A press in the same
+spot as an earlier one is rejected ("same spot as before"); that cut-off is
+`GOODIX_ENROLL_DUP_SCORE` (default 2000).
 
-To see what the matcher sees, run with `FPMATCH_DUMP=1` (e.g.
-`sudo FPMATCH_DUMP=1 ./fpmatch --verify`): every processed capture is saved to
-`~/Desktop/fpmatch-dump/` as a PGM.
+**Verify** gives you up to 3 presses (lift between them). A score of exactly 0
+means that press landed on a part of the finger the template doesn't have yet.
 
-If genuine presses score below the threshold, tune it per-reader with
-`GOODIX_SIGFM_SCORE_THRESHOLD` (lower = more lenient), e.g.
-`sudo GOODIX_SIGFM_SCORE_THRESHOLD=6 ./fpmatch --verify`, and tell me the
-scores so I can set a sensible default.
+**Learning.** Like Touch ID, a verify that matches confidently (score 150 or
+more, `GOODIX_LEARN_MIN_SCORE`) and shows a part of the finger the template
+lacks is added to that finger ("learned a new part of 'index'"). Up to 16
+learned areas are kept per finger, oldest replaced first; your enrollment
+presses are never replaced. Presses that don't match are never learned.
+`GOODIX_LEARN=0` turns this off.
+
+Accept threshold: `GOODIX_SIGFM_SCORE_THRESHOLD` (default 20, Rockytkg's value).
+Other fingers score 0.
+
+Images are prepared the same way as Rockytkg's driver (no-finger baseline
+subtracted, background flattened). `GOODIX_IMGPROC_BASELINE=0` /
+`GOODIX_IMGPROC_FLATFIELD=0` switch those steps off for comparison.
+
+**Re-enroll after updating to 0.10:** the matcher had a bug (fixed) that threw
+away many matching points, so scores are now on a different scale.
+
+To see what the matcher sees, run with `FPMATCH_DUMP=1`, for enroll as well as
+verify (e.g. `sudo FPMATCH_DUMP=1 ./fpmatch --enroll index`). Each capture is
+saved to `~/Desktop/fpmatch-dump/` twice: `<tag>-<time>-NN.pgm` is what the
+matcher sees and `...-raw.pgm` the untouched frame, plus the run's no-finger
+baseline as `base-<time>-raw.pgm`. Files from different runs no longer
+overwrite each other.
 
 After the handshake works, try capturing an image. Hold a finger on the reader
 while it runs:

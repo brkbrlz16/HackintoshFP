@@ -23,11 +23,11 @@ PAIR_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c \
             src/fp_capture.c src/fp_usb.c src/fppair.c
 
 TEST_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c \
-            src/fp_capture.c src/fp_tmpl.c src/fp_enroll.c \
+            src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c \
             tests/mock_dev.c tests/fake_sigfm.c tests/test_main.c
 
 # fpmatch: C glue + SIGFM C++ (OpenCV 4)
-MATCH_C := src/fp_proto.c src/fp_tls.c src/fp_img.c \
+MATCH_C := src/fp_proto.c src/fp_tls.c src/fp_img.c src/fp_base.c \
            src/fp_capture.c src/fp_tmpl.c src/fp_enroll.c \
            src/fp_usb.c src/fpmatch.c
 

@@ -107,8 +107,23 @@ static void handle(mock_dev *m, const uint8_t *f)
         break;
     }
     case 0x20:                 /* SetMode Image: push the test image frame */
-        if (m->img_payload_len)
+        if (!m->finger_down && m->base_payload_len)
+            push_frame(m, 0x20, m->base_payload, m->base_payload_len);
+        else if (m->img_payload_len)
             push_frame(m, 0x20, m->img_payload, m->img_payload_len);
+        m->finger_down = 0;
+        break;
+    case 0x36:                 /* FDT manual sample */
+        if (m->manual_sample)
+            mock_push_fdt(m, 0x100);
+        break;
+    case 0x32:                 /* arm finger-down */
+        m->arms++;
+        if (m->down_on_arm && (m->arms == m->down_on_arm ||
+                               (m->down_every_arm && m->arms > m->down_on_arm))) {
+            mock_push_fdt(m, 0x2);
+            m->finger_down = 1;
+        }
         break;
     case 0xE4: {
         uint32_t type = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |

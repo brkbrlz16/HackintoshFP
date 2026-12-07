@@ -22,6 +22,8 @@ typedef struct fp_sensor_state {
     int      base_valid;              /* FDT threshold table learned */
     uint8_t  img_base[FP_IMG16_BYTES];
     int      img_base_valid;          /* no-finger image captured */
+    int      base_proven;             /* a real finger was detected against it */
+    int      base_dirty;              /* changed since loaded/saved: save it */
 } fp_sensor_state;
 
 /* Patch the 224-byte ChicagoHS config table with the reader's factory OTP
@@ -39,6 +41,36 @@ int fp_sensor_config(fp_io *io, const uint8_t *otp, uint16_t otp_len,
  * row-major 80x64 16-bit frame into img16 and *size. 0 ok, <0 otherwise. */
 int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                          uint8_t *img16, uint16_t *size, int tmo_ms);
+
+/* fp_capture_image_fdt returns -2 when no finger came within tmo_ms and
+ * FP_CAPTURE_REJECTED when the reader kept triggering on frames that were not
+ * a finger (a stale baseline). */
+#define FP_CAPTURE_REJECTED (-5)
+
+/* Progress notes from the self-healing capture below, for the caller to show. */
+enum {
+    FP_NOTE_NO_FINGER = 1,   /* nothing felt for a while: recalibrating */
+    FP_NOTE_REJECTS,         /* reader kept firing on non-finger frames: recalibrating */
+    FP_NOTE_FINGER_ON,       /* a finger is on the reader during calibration */
+    FP_NOTE_READY            /* recalibrated: ask for the press again */
+};
+typedef void (*fp_note_fn)(void *ctx, int note);
+
+/* Take a fresh no-finger baseline (FDT table + image) after a short pause.
+ * The result is not trusted (base_proven = 0) until a finger is detected
+ * against it. 0 ok, -2 a finger stayed on the reader, -3 I/O, -1 otherwise. */
+int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                       fp_note_fn note, void *ctx);
+
+/* Wait for one press, healing a bad baseline on the way: if no finger is felt
+ * within quiet_ms (a finger was resting on the reader when the baseline was
+ * taken, so its press can't register) or the reader keeps triggering on
+ * non-finger frames, recalibrate and keep waiting, until total_ms. On success
+ * the baseline is marked proven (and dirty, if it wasn't before). 0 ok,
+ * -2 nothing within total_ms, -3 I/O error. */
+int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                     uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
+                     fp_note_fn note, void *ctx);
 
 /* After fp_capture_image_fdt succeeds it arms finger-up detection; this waits
  * for the reader's finger-up event (IrqStatus 0x200). 0 = lifted, -2 = timed

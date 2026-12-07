@@ -27,6 +27,20 @@ int fp_enroll_dup_threshold(void)
     return FP_ENROLL_DEFAULT_DUP;
 }
 
+int fp_learn_min_score(void)
+{
+    const char *off = getenv("GOODIX_LEARN");
+    if (off && atoi(off) == 0)
+        return 0;
+    const char *e = getenv("GOODIX_LEARN_MIN_SCORE");
+    if (e) {
+        int v = atoi(e);
+        if (v > 0)
+            return v < fp_sigfm_threshold() ? fp_sigfm_threshold() : v;
+    }
+    return FP_LEARN_DEFAULT_MIN;
+}
+
 static int best_against(const fp_tmpl *t, SigfmImgInfo *probe)
 {
     int best = 0;
@@ -87,6 +101,27 @@ int fp_verify_image(const fp_tmpl *t, const uint8_t *gray8, int w, int h)
     if (!probe)
         return -1;
     int best = best_against(t, probe);
+    sigfm_free_info(probe);
+    return best;
+}
+
+int fp_verify_learn(fp_tmpl *t, const uint8_t *gray8, int w, int h,
+                    int learn_min, int dup_score, int *learned)
+{
+    if (learned)
+        *learned = 0;
+    SigfmImgInfo *probe = sigfm_extract(gray8, w, h);
+    if (!probe)
+        return -1;
+    int best = best_against(t, probe);
+    if (learn_min > 0 && best >= learn_min && (dup_score <= 0 || best < dup_score) &&
+        sigfm_keypoints_count(probe) >= FP_ENROLL_MIN_KEYPOINTS) {
+        int len = 0;
+        unsigned char *blob = sigfm_serialize_binary(probe, &len);
+        if (blob && len > 0 && fp_tmpl_add_learned(t, blob, len) == 0 && learned)
+            *learned = 1;
+        free(blob);
+    }
     sigfm_free_info(probe);
     return best;
 }

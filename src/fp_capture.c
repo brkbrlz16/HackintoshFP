@@ -471,7 +471,8 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             if (plen >= 3 + 16) {
                 uint16_t tf = (uint16_t)(pl[3 + 2] | (pl[3 + 3] << 8));
                 if (irq == 2)      fdt_learn_up(st, &pl[3 + 4], tf);
-                else if (irq == 0x200) fdt_learn_down(st, &pl[3 + 4]);
+                else if (irq == 0x200 && fdt_learn_down(st, &pl[3 + 4]) == 0)
+                    st->base_dirty = 1;    /* re-learned right after a lift: clean */
             }
             if (irq == 2 && !img_req) {       /* finger down: ask for the image */
                 uint8_t im[2] = { 1, 0 };
@@ -487,15 +488,71 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                 fup[0] = 10; fup[1] = 1;
                 memcpy(&fup[2], st->up_base, 12);
                 fp_send_cmd(io, 0x34, fup, sizeof(fup));
+                if (v == 1 && st->base_valid && !st->base_proven) {
+                    st->base_proven = 1;          /* a real finger registered */
+                    st->base_dirty = 1;
+                }
                 return 0;
             }
             if (++rejects > 4)
-                return -2;
+                return FP_CAPTURE_REJECTED;
             img_req = 0;
             arm_fdt_down(io, st);              /* void/bad/drift: re-arm */
         }
     }
     return -2;
+}
+
+static void pause_ms(fp_io *io, int ms)
+{
+    if (io->sleep_ms)
+        io->sleep_ms(io->ctx, ms);
+}
+
+int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                       fp_note_fn note, void *ctx)
+{
+    int r = -1;
+    pause_ms(io, 1500);
+    for (int tries = 0; tries < 4; tries++) {
+        r = fp_fdt_sample_base(tls, io, st);
+        if (r != -2)
+            break;
+        if (note) note(ctx, FP_NOTE_FINGER_ON);
+        pause_ms(io, 1500);
+    }
+    if (r != 0)
+        return r;
+    if (fp_fdt_capture_base_image(tls, io, st) != 0)
+        return -1;
+    st->base_proven = 0;          /* trusted once a finger registers against it */
+    st->base_dirty = 0;
+    return 0;
+}
+
+int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                     uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
+                     fp_note_fn note, void *ctx)
+{
+    long end = mono_ms() + (total_ms > 0 ? total_ms : 30000);
+    if (quiet_ms <= 0)
+        quiet_ms = 7000;
+    for (;;) {
+        long left = end - mono_ms();
+        if (left <= 0)
+            return -2;
+        int slice = quiet_ms < left ? quiet_ms : (int)left;
+        int r = fp_capture_image_fdt(tls, io, st, img16, size, slice);
+        if (r == 0 || r == -3)
+            return r;
+        if (end - mono_ms() < 3000)
+            return -2;                /* no time left to recalibrate and wait */
+        if (note) note(ctx, r == FP_CAPTURE_REJECTED ? FP_NOTE_REJECTS : FP_NOTE_NO_FINGER);
+        int c = fp_fdt_recalibrate(tls, io, st, note, ctx);
+        if (c == -3)
+            return -3;
+        if (note) note(ctx, FP_NOTE_READY);
+    }
 }
 
 int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms)
@@ -511,8 +568,8 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
         int irq = fdt_irq_status(pl, plen);
         if (irq < 0)
             continue;              /* stray image/ack frame: ignore */
-        if (plen >= 3 + 16 && irq == 0x200)
-            fdt_learn_down(st, &pl[3 + 4]);
+        if (plen >= 3 + 16 && irq == 0x200 && fdt_learn_down(st, &pl[3 + 4]) == 0)
+            st->base_dirty = 1;    /* fresh no-finger reading, taken right after a lift */
         if (irq == 0x200)
             return 0;              /* finger lifted */
     }

@@ -36,6 +36,8 @@
 #include <string>
 
 #include <opencv2/opencv.hpp>
+#include <set>
+#include <tuple>
 #include <vector>
 
 namespace bin {
@@ -73,10 +75,15 @@ struct match {
     {
         return std::tie(this->p1, this->p2) == std::tie(right.p1, right.p2);
     }
+    // HackintoshFP change: the original compared only p1.y (its second
+    // clause repeated the first), so std::set treated every match whose frame
+    // keypoint sat on the same row as a duplicate and dropped it. On an 80x64
+    // sensor that threw away a large share of the real matches. Compare the
+    // full pair instead.
     bool operator<(const match& right) const
     {
-        return (this->p1.y < right.p1.y) ||
-               ((this->p1.y < right.p1.y) && this->p1.x < right.p1.x);
+        return std::tie(this->p1.y, this->p1.x, this->p2.y, this->p2.x) <
+               std::tie(right.p1.y, right.p1.x, right.p2.y, right.p2.x);
     }
 };
 struct angle {
