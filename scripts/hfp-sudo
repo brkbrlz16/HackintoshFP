@@ -19,7 +19,9 @@ set -euo pipefail
 
 PAMD="${HFP_PAM_DIR:-/etc/pam.d}"            # override for tests only
 HFP_HOME="${HFP_HOME:-/usr/local/hack-touchid}"
-MODULE="$HFP_HOME/lib/pam_hfp.so"
+# Outside $HFP_HOME on purpose: deleting that folder must never leave sudo_local pointing at a
+# missing module (OpenPAM then refuses to start sudo at all).
+MODULE="${HFP_PAM_MODULE:-/Library/Security/HackintoshFP/pam_hfp.so}"
 PAMCHECK="$HFP_HOME/bin/hfp-pamcheck"
 LOCAL="$PAMD/sudo_local"
 TAG="# HackintoshFP fingerprint (hfp-sudo)"

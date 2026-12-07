@@ -183,9 +183,23 @@ pairing on demand.
 ## Logs and uninstall
 
 - Service log: `/Library/Logs/HackintoshFP/hfpd.log`
-- `sudo /usr/local/hack-touchid/bin/hfp-uninstall` turns sudo and admin
-  dialogs off first, removes the stored passwords, and keeps your fingers
-  unless you add `--purge`.
+- Agent log: `~/Library/Logs/HackintoshFP-agent.log`
+
+```sh
+sudo hfp-uninstall           # remove the service; keep fingers, settings, pairing key, calibration
+sudo hfp-uninstall --purge   # remove everything (a new install pairs and calibrates again by itself)
+```
+Both put sudo, admin dialogs and your lock-screen message back first, and remove
+the stored passwords. Don't delete `/usr/local/hack-touchid` by hand: the
+uninstaller is what restores macOS's admin rules from the copies kept there.
+(Since 0.13.1 the sudo module lives in `/Library/Security/HackintoshFP`, so even
+deleting that folder by hand no longer breaks sudo.)
+
+If sudo ever says "unable to initialize PAM", fix it with macOS's own password
+dialog (it doesn't use sudo):
+```sh
+osascript -e 'do shell script "sed -i \"\" \"/pam_hfp/d\" /etc/pam.d/sudo_local" with administrator privileges'
+```
 
 The sudo module, the lock-screen agent, the admin-dialog plugin, `hfp-sudo`,
 `hfp-admin`, `hfp-sign` and parts of the service are adapted from

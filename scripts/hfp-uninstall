@@ -1,18 +1,76 @@
 #!/bin/bash
-# hfp-uninstall - remove the fingerprint service. Keeps your enrolled fingers, the pairing key
-# and the calibration unless you pass --purge. Stored login passwords are always removed.
+# hfp-uninstall - remove HackintoshFP (the fingerprint service).
+#
+#   sudo hfp-uninstall           remove the service; keep enrolled fingers, settings, the reader's
+#                                pairing key and calibration (a reinstall picks them up again)
+#   sudo hfp-uninstall --purge   remove everything: also fingers, settings, the pairing key,
+#                                the calibration, the logs and this Mac's signing certificate
+#
+# Either way: sudo and admin dialogs go back to macOS's own behaviour first, the lock-screen
+# message goes back to yours, and stored login passwords are removed from the System keychain.
+#
+# Order matters. Nothing is deleted until sudo no longer points at the fingerprint module and
+# the admin dialogs no longer use the plugin, so neither can be left referring to a missing file.
 set -uo pipefail
-[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+
 HOME_DIR=/usr/local/hack-touchid
+PAM_DIR=/Library/Security/HackintoshFP                         # the sudo module (0.13+)
+PLUGIN=/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
 SUPPORT="/Library/Application Support/HackintoshFP"
-# sudo and admin dialogs first, so nothing points at files that are gone
-"$HOME_DIR/bin/hfp-sudo" disable 2>/dev/null || true
-"$HOME_DIR/bin/hfp-admin" disable 2>/dev/null || true
-CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
-[ "$CONSOLE_UID" != 0 ] && launchctl bootout "gui/$CONSOLE_UID/org.hackintoshfp.agent" 2>/dev/null
-launchctl bootout system/org.hackintoshfp.hfpd 2>/dev/null
-# lock-screen message: give the person's own text back (or none)
+LOG_DIR=/Library/Logs/HackintoshFP
+SUDO_LOCAL=/etc/pam.d/sudo_local
+DAEMON=org.hackintoshfp.hfpd
+AGENT=org.hackintoshfp.agent
+PURGE=0
+
+case "${1:-}" in
+  "") ;;
+  --purge) PURGE=1 ;;
+  -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "usage: sudo hfp-uninstall [--purge]" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "run with sudo: sudo hfp-uninstall${1:+ $1}" >&2; exit 1; }
+
+say() { echo "==> $*"; }
+
+# ---------------------------------------------------------------- 1. sudo
+say "sudo: back to the password only"
+if [ -x "$HOME_DIR/bin/hfp-sudo" ]; then
+  "$HOME_DIR/bin/hfp-sudo" disable || true
+fi
+# Belt and braces: no line may mention the module once its file is gone.
+if [ -f "$SUDO_LOCAL" ] && grep -q 'pam_hfp' "$SUDO_LOCAL"; then
+  cp -p "$SUDO_LOCAL" "$SUDO_LOCAL.hfp-uninstall-backup"
+  tmp="$(mktemp /etc/pam.d/.sudo_local.XXXXXX)"
+  grep -v 'pam_hfp' "$SUDO_LOCAL" | grep -v '^# HackintoshFP fingerprint' > "$tmp"
+  chmod 444 "$tmp"; chown root:wheel "$tmp"
+  mv -f "$tmp" "$SUDO_LOCAL"
+fi
+if [ -f "$SUDO_LOCAL" ] && grep -q 'pam_hfp' "$SUDO_LOCAL"; then
+  echo "STOPPED: $SUDO_LOCAL still mentions pam_hfp, so nothing was removed." >&2
+  echo "Fix it, then run this again:" >&2
+  echo "  osascript -e 'do shell script \"sed -i \\\"\\\" \\\"/pam_hfp/d\\\" /etc/pam.d/sudo_local\" with administrator privileges'" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------- 2. admin dialogs
+say "Admin dialogs: back to macOS's own rules"
+admin_left=0
+if [ -x "$HOME_DIR/bin/hfp-admin" ]; then
+  "$HOME_DIR/bin/hfp-admin" disable || admin_left=1
+elif ls "$SUPPORT/authdb/"*.plist >/dev/null 2>&1; then
+  admin_left=1                     # rules still switched, but the script that restores them is gone
+fi
+if [ $admin_left = 1 ]; then
+  echo "STOPPED: some admin rules still use the fingerprint plugin, so nothing was removed" >&2
+  echo "(removing the plugin now could break those dialogs). Reinstall the package, then run:" >&2
+  echo "  sudo /usr/local/hack-touchid/bin/hfp-uninstall${1:+ $1}" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------- 3. lock-screen message
 if grep -q '^lock-message=1' "$HOME_DIR/settings" 2>/dev/null; then
+  say "Lock-screen message: putting yours back"
   LW=/Library/Preferences/com.apple.loginwindow
   saved="$(sed -n 's/^lock-message-saved=//p' "$HOME_DIR/settings" | head -1)"
   if [ "${saved:0:1}" = 1 ] && [ -n "${saved:1}" ]; then
@@ -22,21 +80,48 @@ if grep -q '^lock-message=1' "$HOME_DIR/settings" 2>/dev/null; then
   fi
   sed -i '' 's/^lock-message=1/lock-message=0/' "$HOME_DIR/settings" 2>/dev/null || true
 fi
-# the GUI's prompt app, if installed, falls back by itself; the daemon goes now
-rm -f /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist /Library/LaunchAgents/org.hackintoshfp.agent.plist
-rm -rf /Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
-rm -f /usr/local/bin/hfpctl /usr/local/bin/hfp-sudo /usr/local/bin/hfp-admin
-# stored login passwords (System keychain), one item per user
+
+# ---------------------------------------------------------------- 4. stop everything
+say "Stopping the service and the lock-screen helper"
+for u in $( { stat -f %u /dev/console 2>/dev/null; ps -axo uid=,comm= | awk '/hfp-agent$/ {print $1}'; } | sort -u); do
+  [ "$u" != 0 ] && launchctl bootout "gui/$u/$AGENT" 2>/dev/null
+done
+launchctl bootout "system/$DAEMON" 2>/dev/null
+pkill -x hfp-agent 2>/dev/null
+pkill -x hfpd 2>/dev/null
+
+# ---------------------------------------------------------------- 5. remove the installed files
+say "Removing the installed files"
+rm -f "/Library/LaunchDaemons/$DAEMON.plist" "/Library/LaunchAgents/$AGENT.plist"
+rm -rf "$PLUGIN" "$PAM_DIR"
+for t in hfpctl hfp-sudo hfp-admin hfp-uninstall; do
+  [ -L "/usr/local/bin/$t" ] && rm -f "/usr/local/bin/$t"
+done
 while security delete-generic-password -s org.hackintoshfp.password /Library/Keychains/System.keychain >/dev/null 2>&1; do :; done
-if [ "${1:-}" = "--purge" ]; then
-  "$HOME_DIR/bin/hfp-sign" remove 2>/dev/null || true
-  rm -rf "$HOME_DIR/users" "$HOME_DIR/policy.bin" "$HOME_DIR/settings" "$SUPPORT"
-fi
-rm -rf "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app"
-pkgutil --forget org.hackintoshfp.daemon >/dev/null 2>&1 || true
-if [ "${1:-}" = "--purge" ]; then
-  echo "Removed, including enrolled fingers. (The pairing key and calibration stay for fppair/fpmatch.)"
+
+if [ $PURGE = 1 ]; then
+  [ -x "$HOME_DIR/bin/hfp-sign" ] && "$HOME_DIR/bin/hfp-sign" remove 2>/dev/null
+  rm -rf "$HOME_DIR" "$SUPPORT" "$LOG_DIR"
+  rm -f /Users/*/Library/Logs/HackintoshFP-agent.log 2>/dev/null
 else
-  echo "Removed. Enrolled fingers kept in $HOME_DIR/users (sudo hfp-uninstall --purge removes them)."
+  # keep: users/ (fingers), settings, policy.bin, psk.bin (pairing key), baseline.bin (calibration)
+  rm -rf "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app"
+fi
+pkgutil --forget org.hackintoshfp.daemon >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------- done
+echo
+if [ $PURGE = 1 ]; then
+  echo "HackintoshFP is removed completely: fingers, settings, the pairing key, the calibration and"
+  echo "the logs are gone. A new install pairs and calibrates the reader again by itself."
+else
+  echo "HackintoshFP is removed. Kept in $HOME_DIR for a reinstall: your fingers, settings,"
+  echo "the pairing key and the calibration (sudo hfp-uninstall --purge removes those too)."
 fi
 echo "Stored login passwords were removed from the System keychain."
+echo "If HFP Agent is still listed in Privacy & Security > Accessibility, remove it there with -."
+if [ -d "/Library/PreferencePanes/FingerprintPassword.prefPane" ]; then
+  echo "The Fingerprint & Password pane (HackintoshFPGUI) is still installed. To remove it:"
+  echo "  sudo \"/Library/Application Support/HackintoshFPGUI/uninstall.sh\""
+fi
+exit 0

@@ -4,7 +4,10 @@
 # Installs:
 #   /usr/local/hack-touchid/bin/  hfpd hfpctl hfp-sudo hfp-admin hfp-sign hfp-uninstall
 #                                 hfp-pamcheck hfp-authcheck
-#   /usr/local/hack-touchid/lib/  pam_hfp.so, libs/ (OpenCV for hfpd)
+#   /usr/local/hack-touchid/lib/  libs/ (OpenCV for hfpd)
+#   /Library/Security/HackintoshFP/pam_hfp.so    the sudo module: outside the folder above, so
+#                                 deleting that folder by hand can never leave sudo pointing at a
+#                                 missing module (sudo would stop working)
 #   /usr/local/hack-touchid/HFPAgent.app             lock-screen agent
 #   /Library/Security/SecurityAgentPlugins/HackintoshFP.bundle   admin-dialog plugin
 #                                 (used only for the rights `hfp-admin enable` switches)
@@ -20,11 +23,12 @@ trap 'rm -rf "$T"' EXIT
 
 R="$T/root"
 H="$R/usr/local/hack-touchid"
+PAMDIR="$R/Library/Security/HackintoshFP"
 mkdir -p "$H/bin" "$H/lib/libs" "$R/Library/LaunchDaemons" "$R/Library/LaunchAgents" \
-         "$R/Library/Security/SecurityAgentPlugins"
+         "$R/Library/Security/SecurityAgentPlugins" "$PAMDIR"
 cp build/hfpd build/hfpctl build/hfp-pamcheck build/hfp-authcheck "$H/bin/"
 cp scripts/hfp-sudo scripts/hfp-admin scripts/hfp-sign scripts/hfp-uninstall "$H/bin/"
-cp build/pam_hfp.so "$H/lib/"
+cp build/pam_hfp.so "$PAMDIR/"
 cp launchd/org.hackintoshfp.hfpd.plist "$R/Library/LaunchDaemons/"
 cp launchd/org.hackintoshfp.agent.plist "$R/Library/LaunchAgents/"
 
@@ -34,8 +38,8 @@ system_libs_only() {   # FILE: loaded into sudo / authorizationhost / the login 
     case "$d" in /usr/lib/*|/System/*) ;; *) echo "$1 links $d - must use system libraries only" >&2; exit 1 ;; esac
   done
 }
-system_libs_only "$H/lib/pam_hfp.so"
-nm -gU "$H/lib/pam_hfp.so" | grep -q '_pam_sm_authenticate$' || { echo "pam_sm_authenticate not exported" >&2; exit 1; }
+system_libs_only "$PAMDIR/pam_hfp.so"
+nm -gU "$PAMDIR/pam_hfp.so" | grep -q '_pam_sm_authenticate$' || { echo "pam_sm_authenticate not exported" >&2; exit 1; }
 
 # Authorization plugin bundle
 AP="$R/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle"
@@ -132,7 +136,7 @@ if otool -L "$H/bin/hfpd" "$H/lib/libs/"*.dylib | grep -E '^\s*(/usr/local/(opt|
 fi
 
 chmod 755 "$H/bin/"*
-chmod 444 "$H/lib/pam_hfp.so"
+chmod 444 "$PAMDIR/pam_hfp.so"
 chmod 644 "$R/Library/LaunchDaemons/org.hackintoshfp.hfpd.plist" "$R/Library/LaunchAgents/org.hackintoshfp.agent.plist"
 
 S="$T/scripts"
@@ -140,6 +144,16 @@ mkdir -p "$S"
 cp pkg/preinstall pkg/postinstall "$S/"
 chmod 755 "$S/"*
 
-pkgbuild --root "$R" --scripts "$S" --identifier org.hackintoshfp.daemon \
+# Bundles must land where the package says: otherwise Installer "relocates" them to any other
+# copy with the same bundle id it finds on the disk.
+C="$T/components.plist"
+pkgbuild --analyze --root "$R" "$C"
+n=0
+while plutil -extract "$n" xml1 -o /dev/null "$C" 2>/dev/null; do
+  plutil -replace "$n.BundleIsRelocatable" -bool NO "$C"
+  n=$((n + 1))
+done
+
+pkgbuild --root "$R" --component-plist "$C" --scripts "$S" --identifier org.hackintoshfp.daemon \
          --version "$VERSION" --install-location / --ownership recommended "$OUT"
 echo "built $OUT"

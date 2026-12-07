@@ -5,7 +5,7 @@
  * the Ctrl-C handling and the module pinning are theirs.
  *
  * Use as a "sufficient" module in front of the password, in /etc/pam.d/sudo_local:
- *   auth       sufficient     /usr/local/hack-touchid/lib/pam_hfp.so
+ *   auth       sufficient     /Library/Security/HackintoshFP/pam_hfp.so
  *
  * PAM_SUCCESS on a fingerprint match. Otherwise the stack falls through to the
  * normal password prompt:

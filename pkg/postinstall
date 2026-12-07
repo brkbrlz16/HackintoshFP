@@ -6,16 +6,25 @@ PLIST=/Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
 AGENT_PLIST=/Library/LaunchAgents/org.hackintoshfp.agent.plist
 PLUGIN=/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
 
-chown -R root:wheel "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app" "$PLUGIN" "$PLIST" "$AGENT_PLIST"
-chmod 755 "$HOME_DIR" "$HOME_DIR/bin" "$HOME_DIR/lib"
+PAMDIR=/Library/Security/HackintoshFP
+
+chown -R root:wheel "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app" "$PLUGIN" "$PLIST" "$AGENT_PLIST" "$PAMDIR"
+chmod 755 "$HOME_DIR" "$HOME_DIR/bin" "$HOME_DIR/lib" "$PAMDIR"
 chmod 755 "$HOME_DIR"/bin/*
-chmod 444 "$HOME_DIR/lib/pam_hfp.so"
+chmod 444 "$PAMDIR/pam_hfp.so"
 [ -d "$HOME_DIR/lib/libs" ] && chmod 755 "$HOME_DIR/lib/libs" && chmod 444 "$HOME_DIR"/lib/libs/* 2>/dev/null
 chmod -R go-w "$HOME_DIR/HFPAgent.app" "$PLUGIN"
 chmod 644 "$PLIST" "$AGENT_PLIST"
 xattr -dr com.apple.quarantine "$HOME_DIR/HFPAgent.app" "$PLUGIN" 2>/dev/null || true
 mkdir -p /Library/Logs/HackintoshFP /usr/local/bin
-for t in hfpctl hfp-sudo hfp-admin; do ln -sf "$HOME_DIR/bin/$t" "/usr/local/bin/$t" 2>/dev/null || true; done
+for t in hfpctl hfp-sudo hfp-admin hfp-uninstall; do ln -sf "$HOME_DIR/bin/$t" "/usr/local/bin/$t" 2>/dev/null || true; done
+
+# 0.12 and older kept the sudo module in $HOME_DIR/lib: point sudo at its new home.
+if grep -q "^[^#]*$HOME_DIR/lib/pam_hfp\.so" /etc/pam.d/sudo_local 2>/dev/null; then
+  "$HOME_DIR/bin/hfp-sudo" disable >/dev/null
+  "$HOME_DIR/bin/hfp-sudo" enable || echo "note: fingerprint for sudo is off now - turn it on in the pane or: sudo hfp-sudo enable"
+fi
+grep -q "^[^#]*$HOME_DIR/lib/pam_hfp\.so" /etc/pam.d/sudo_local 2>/dev/null || rm -f "$HOME_DIR/lib/pam_hfp.so"
 
 # A signature that stays the same across upgrades, so Accessibility doesn't need granting again.
 "$HOME_DIR/bin/hfp-sign" sign "$HOME_DIR/HFPAgent.app" \
