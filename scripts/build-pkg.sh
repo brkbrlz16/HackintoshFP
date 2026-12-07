@@ -92,10 +92,35 @@ cat > "$AA/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$AA/Contents/Info.plist" >/dev/null
 system_libs_only "$AA/Contents/MacOS/hfp-agent"
-codesign --force --sign - --options runtime --identifier org.hackintoshfp.agent "$AA"
-codesign --verify --strict "$AA"
-codesign -dv "$AA" 2>&1 | grep -q 'flags=.*runtime' || { echo "agent lacks the hardened runtime" >&2; exit 1; }
-"$AA/Contents/MacOS/hfp-agent" --version
+AGENT_BIN="$AA/Contents/MacOS/hfp-agent"
+
+# Sign the actual executable with Hardened Runtime.
+codesign --force --sign - \
+  --options runtime \
+  --identifier org.hackintoshfp.agent \
+  "$AGENT_BIN"
+
+# Sign the containing app bundle with the same runtime option.
+codesign --force --sign - \
+  --options runtime \
+  --identifier org.hackintoshfp.agent \
+  "$AA"
+
+# Verify the app bundle.
+codesign --verify --strict --verbose=2 "$AA"
+
+# Inspect the actual executable signature.
+echo "HFP Agent signature:"
+AGENT_SIGNATURE="$(codesign --display --verbose=4 "$AGENT_BIN" 2>&1)"
+printf '%s\n' "$AGENT_SIGNATURE"
+
+# Check the executable's CodeDirectory flags.
+if ! printf '%s\n' "$AGENT_SIGNATURE" | grep -q 'flags=.*runtime'; then
+  echo "ERROR: hfp-agent executable lacks the hardened runtime." >&2
+  exit 1
+fi
+
+"$AGENT_BIN" --version
 
 # hfpd links OpenCV dynamically: bundle those dylibs next to it.
 dylibbundler -od -b -x "$H/bin/hfpd" -d "$H/lib/libs" -p @executable_path/../lib/libs
