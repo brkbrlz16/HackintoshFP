@@ -10,6 +10,8 @@
  *   hfpctl rename ID NAME
  *   hfpctl delete ID                    asks for your password
  *   hfpctl password                     type your password to turn fingerprint back on
+ *   hfpctl password set|check|clear     the stored login password the lock screen and
+ *                                       admin dialogs use (System keychain, root-only)
  *   sudo hfpctl repair                  re-pair the reader now if Windows took it
  *   -u USER (root only)  act for another user
  *
@@ -117,7 +119,7 @@ static void usage(void)
 {
     fprintf(stderr,
         "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
-        "              | rename ID NAME | delete ID | password | repair\n");
+        "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n");
 }
 
 int main(int argc, char **argv)
@@ -166,8 +168,21 @@ int main(int argc, char **argv)
         xpc_dictionary_set_int64(m, HFP_KEY_ID, atoi(argv[argi]));
         needs_pw = geteuid() != 0;
     } else if (!strcmp(cmd, "password")) {
-        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_PASSWORD);
-        needs_pw = 1;
+        const char *sub = argi < argc ? argv[argi] : "";
+        if (!strcmp(sub, "set")) {
+            xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_PW_SET);
+            needs_pw = 1;
+        } else if (!strcmp(sub, "check")) {
+            xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_PW_CHECK);
+        } else if (!strcmp(sub, "clear")) {
+            xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_PW_CLEAR);
+        } else if (!*sub) {
+            xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_PASSWORD);
+            needs_pw = 1;
+        } else {
+            usage();
+            return 2;
+        }
     } else if (!strcmp(cmd, "repair")) {
         xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_REPAIR);
     } else {
@@ -214,6 +229,8 @@ int main(int argc, char **argv)
                    xpc_dictionary_get_string(r, HFP_KEY_REASON));
         else
             printf("fingerprint   : on\n");
+        printf("stored password: %s\n", xpc_dictionary_get_bool(r, HFP_KEY_PW_STORED)
+               ? "yes (lock screen / admin dialogs)" : "no (hfpctl password set)");
     } else if (!strcmp(cmd, "list")) {
         xpc_object_t arr = xpc_dictionary_get_value(r, HFP_KEY_FINGERS);
         size_t n = arr ? xpc_array_get_count(arr) : 0;
@@ -244,7 +261,18 @@ int main(int argc, char **argv)
         printf(xpc_dictionary_get_bool(r, HFP_KEY_REPAIRED) ? "Re-paired the reader to macOS.\n"
                                                              : "The reader was already paired to macOS.\n");
     } else if (!strcmp(cmd, "password")) {
-        printf("Fingerprint is on.\n");
+        const char *sub = argc > 2 ? argv[argc - 1] : "";
+        if (!strcmp(sub, "set"))
+            printf("Stored. The lock screen and admin dialogs can use your fingerprint.\n");
+        else if (!strcmp(sub, "check")) {
+            int st = xpc_dictionary_get_bool(r, HFP_KEY_PW_STORED), ok = xpc_dictionary_get_bool(r, HFP_KEY_PW_VALID);
+            printf("stored password: %s\n", !st ? "none (hfpctl password set)" :
+                   ok ? "stored and valid" : "OUTDATED - run: hfpctl password set");
+            rc = st && ok ? 0 : 1;
+        } else if (!strcmp(sub, "clear"))
+            printf("Removed the stored password. The lock screen and admin dialogs will ask for it.\n");
+        else
+            printf("Fingerprint is on.\n");
     } else {
         printf("Done.\n");
     }

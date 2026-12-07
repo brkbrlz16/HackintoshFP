@@ -1,6 +1,7 @@
 #!/bin/bash
-# Stop a running daemon before its files are replaced. Fingers, the pairing key
-# and the calibration in /usr/local/hack-touchid are kept.
-LABEL=org.hackintoshfp.hfpd
-launchctl bootout system/$LABEL 2>/dev/null || true
+# Stop the daemon and the lock-screen agent before their files are replaced. Fingers, the
+# pairing key, the calibration and stored passwords are kept.
+launchctl bootout system/org.hackintoshfp.hfpd 2>/dev/null || true
+CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+[ "$CONSOLE_UID" != 0 ] && launchctl bootout "gui/$CONSOLE_UID/org.hackintoshfp.agent" 2>/dev/null || true
 exit 0

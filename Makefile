@@ -41,7 +41,8 @@ DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair
             src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c \
             src/fp_enroll.c src/fp_usb.c \
             src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c \
-            src/daemon/hfpd_sys.c src/daemon/hfpd.c
+            src/daemon/hfpd_sys.c src/daemon/hfpd_secret.c src/daemon/hfpd_peer.c \
+            src/daemon/hfpd_prompt.c src/daemon/hfpd.c
 
 DAEMON_OBJ := $(DAEMON_C:src/%.c=$(BUILD)/%.o)
 
@@ -185,7 +186,8 @@ $(BUILD)/fpmatch: $(MATCH_OBJ) $(BUILD)/sigfm.o
 	$(SIGN) $@
 
 # Daemon, client, PAM module, PAM load checker (macOS)
-daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck
+daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck \
+        $(BUILD)/hfp-agent $(BUILD)/HackintoshFP.so $(BUILD)/hfp-authcheck
 
 $(BUILD)/hfpd: $(DAEMON_OBJ) $(BUILD)/sigfm.o
 	$(CXX) -o $@ $(DAEMON_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS) -lpam
@@ -202,6 +204,20 @@ $(BUILD)/pam_hfp.so: src/pam/pam_hfp.c $(HEADERS) | $(BUILD)
 
 $(BUILD)/hfp-pamcheck: src/tools/hfp-pamcheck.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/tools/hfp-pamcheck.c -lpam
+	$(SIGN) $@
+
+# Lock-screen agent: system frameworks only (signed with the hardened runtime in the package)
+$(BUILD)/hfp-agent: src/agent/hfp-agent.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/agent/hfp-agent.c \
+		-framework ApplicationServices -framework Carbon -framework CoreFoundation
+
+# Authorization plugin (loaded into authorizationhost): system frameworks only
+$(BUILD)/HackintoshFP.so: src/authplugin/hfp-authplugin.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/daemon -fvisibility=hidden -bundle -o $@ src/authplugin/hfp-authplugin.c \
+		-framework Security -framework CoreFoundation
+
+$(BUILD)/hfp-authcheck: src/tools/hfp-authcheck.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/tools/hfp-authcheck.c -framework Security
 	$(SIGN) $@
 
 pkg: daemon

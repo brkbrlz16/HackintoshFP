@@ -11,8 +11,8 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 1. Windows key reuse: blocked - the driver seals its key with a secret we can't reproduce | abandoned |
 | 1b. `fppair`: macOS's own pairing key, TLS session, image capture, finger detection | done |
 | 2. `fpmatch` enroll + match (SIGFM/OpenCV 4): calibration, two-round enrollment, learning | done (0.11 retunes the cut-offs) |
-| 3. `hfpd` background service + `hfpctl` + fingerprint for `sudo` (see `docs/DAEMON.md`) | **this build** |
-| 4. Lock screen and admin dialogs | next |
+| 3. `hfpd` background service + `hfpctl` + fingerprint for `sudo` (see `docs/DAEMON.md`) | done |
+| 4. Lock screen and admin dialogs | **this build** |
 | 5. Settings pane (separate repo) and its installer | later |
 
 ## The reader

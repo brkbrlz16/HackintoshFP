@@ -2,9 +2,14 @@
 # build-pkg.sh - package the daemon as an installer (.pkg). Run after `make daemon`.
 #
 # Installs:
-#   /usr/local/hack-touchid/bin/  hfpd hfpctl hfp-pamcheck hfp-sudo hfp-uninstall
+#   /usr/local/hack-touchid/bin/  hfpd hfpctl hfp-sudo hfp-admin hfp-sign hfp-uninstall
+#                                 hfp-pamcheck hfp-authcheck
 #   /usr/local/hack-touchid/lib/  pam_hfp.so, libs/ (OpenCV for hfpd)
+#   /usr/local/hack-touchid/HFPAgent.app             lock-screen agent
+#   /Library/Security/SecurityAgentPlugins/HackintoshFP.bundle   admin-dialog plugin
+#                                 (used only for the rights `hfp-admin enable` switches)
 #   /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
+#   /Library/LaunchAgents/org.hackintoshfp.agent.plist
 # Keeps (never in the package): users/ (fingers), psk.bin, baseline.bin, policy.bin.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,11 +20,82 @@ trap 'rm -rf "$T"' EXIT
 
 R="$T/root"
 H="$R/usr/local/hack-touchid"
-mkdir -p "$H/bin" "$H/lib/libs" "$R/Library/LaunchDaemons"
-cp build/hfpd build/hfpctl build/hfp-pamcheck "$H/bin/"
-cp scripts/hfp-sudo scripts/hfp-uninstall "$H/bin/"
+mkdir -p "$H/bin" "$H/lib/libs" "$R/Library/LaunchDaemons" "$R/Library/LaunchAgents" \
+         "$R/Library/Security/SecurityAgentPlugins"
+cp build/hfpd build/hfpctl build/hfp-pamcheck build/hfp-authcheck "$H/bin/"
+cp scripts/hfp-sudo scripts/hfp-admin scripts/hfp-sign scripts/hfp-uninstall "$H/bin/"
 cp build/pam_hfp.so "$H/lib/"
 cp launchd/org.hackintoshfp.hfpd.plist "$R/Library/LaunchDaemons/"
+cp launchd/org.hackintoshfp.agent.plist "$R/Library/LaunchAgents/"
+
+system_libs_only() {   # FILE: loaded into sudo / authorizationhost / the login session
+  local d
+  for d in $(otool -L "$1" | tail -n +2 | awk '{print $1}'); do
+    case "$d" in /usr/lib/*|/System/*) ;; *) echo "$1 links $d - must use system libraries only" >&2; exit 1 ;; esac
+  done
+}
+system_libs_only "$H/lib/pam_hfp.so"
+nm -gU "$H/lib/pam_hfp.so" | grep -q '_pam_sm_authenticate$' || { echo "pam_sm_authenticate not exported" >&2; exit 1; }
+
+# Authorization plugin bundle
+AP="$R/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle"
+mkdir -p "$AP/Contents/MacOS"
+cp build/HackintoshFP.so "$AP/Contents/MacOS/HackintoshFP"
+cat > "$AP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>HackintoshFP</string>
+  <key>CFBundleIdentifier</key><string>org.hackintoshfp.authplugin</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>HackintoshFP</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+</dict>
+</plist>
+PLIST
+plutil -lint "$AP/Contents/Info.plist" >/dev/null
+system_libs_only "$AP/Contents/MacOS/HackintoshFP"
+nm -gU "$AP/Contents/MacOS/HackintoshFP" | grep -q '_AuthorizationPluginCreate$' \
+  || { echo "AuthorizationPluginCreate not exported" >&2; exit 1; }
+codesign --force --sign - --identifier org.hackintoshfp.authplugin "$AP"
+codesign --verify --strict "$AP"
+
+# Lock-screen agent: a background-only app, so Accessibility lists it by name. It receives the
+# stored password, so: hardened runtime, fixed identifier (hfpd checks both), system libs only.
+# The postinstall re-signs it with a certificate made on this Mac, so Accessibility survives
+# upgrades; this ad-hoc signature is the fallback.
+AA="$H/HFPAgent.app"
+mkdir -p "$AA/Contents/MacOS" "$AA/Contents/Resources"
+cp build/hfp-agent "$AA/Contents/MacOS/hfp-agent"
+cat > "$AA/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>hfp-agent</string>
+  <key>CFBundleIdentifier</key><string>org.hackintoshfp.agent</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>HFP Agent</string>
+  <key>CFBundleDisplayName</key><string>HFP Agent</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSBackgroundOnly</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$AA/Contents/Info.plist" >/dev/null
+system_libs_only "$AA/Contents/MacOS/hfp-agent"
+codesign --force --sign - --options runtime --identifier org.hackintoshfp.agent "$AA"
+codesign --verify --strict "$AA"
+codesign -dv "$AA" 2>&1 | grep -q 'flags=.*runtime' || { echo "agent lacks the hardened runtime" >&2; exit 1; }
+"$AA/Contents/MacOS/hfp-agent" --version
 
 # hfpd links OpenCV dynamically: bundle those dylibs next to it.
 dylibbundler -od -b -x "$H/bin/hfpd" -d "$H/lib/libs" -p @executable_path/../lib/libs
@@ -32,7 +108,7 @@ fi
 
 chmod 755 "$H/bin/"*
 chmod 444 "$H/lib/pam_hfp.so"
-chmod 644 "$R/Library/LaunchDaemons/org.hackintoshfp.hfpd.plist"
+chmod 644 "$R/Library/LaunchDaemons/org.hackintoshfp.hfpd.plist" "$R/Library/LaunchAgents/org.hackintoshfp.agent.plist"
 
 S="$T/scripts"
 mkdir -p "$S"

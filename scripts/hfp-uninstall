@@ -1,19 +1,30 @@
 #!/bin/bash
-# hfp-uninstall - remove the fingerprint daemon. Keeps your enrolled fingers,
-# the pairing key and the calibration unless you pass --purge.
-set -euo pipefail
+# hfp-uninstall - remove the fingerprint service. Keeps your enrolled fingers, the pairing key
+# and the calibration unless you pass --purge. Stored login passwords are always removed.
+set -uo pipefail
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 HOME_DIR=/usr/local/hack-touchid
-# sudo first, so it never points at a module that is gone
+SUPPORT="/Library/Application Support/HackintoshFP"
+# sudo and admin dialogs first, so nothing points at files that are gone
 "$HOME_DIR/bin/hfp-sudo" disable 2>/dev/null || true
-launchctl bootout system/org.hackintoshfp.hfpd 2>/dev/null || true
-rm -f /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
-rm -f /usr/local/bin/hfpctl /usr/local/bin/hfp-sudo
-rm -rf "$HOME_DIR/bin" "$HOME_DIR/lib"
+"$HOME_DIR/bin/hfp-admin" disable 2>/dev/null || true
+CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+[ "$CONSOLE_UID" != 0 ] && launchctl bootout "gui/$CONSOLE_UID/org.hackintoshfp.agent" 2>/dev/null
+launchctl bootout system/org.hackintoshfp.hfpd 2>/dev/null
+rm -f /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist /Library/LaunchAgents/org.hackintoshfp.agent.plist
+rm -rf /Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
+rm -f /usr/local/bin/hfpctl /usr/local/bin/hfp-sudo /usr/local/bin/hfp-admin
+# stored login passwords (System keychain), one item per user
+while security delete-generic-password -s org.hackintoshfp.password /Library/Keychains/System.keychain >/dev/null 2>&1; do :; done
+if [ "${1:-}" = "--purge" ]; then
+  "$HOME_DIR/bin/hfp-sign" remove 2>/dev/null || true
+  rm -rf "$HOME_DIR/users" "$HOME_DIR/policy.bin" "$SUPPORT"
+fi
+rm -rf "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app"
 pkgutil --forget org.hackintoshfp.daemon >/dev/null 2>&1 || true
 if [ "${1:-}" = "--purge" ]; then
-  rm -rf "$HOME_DIR/users" "$HOME_DIR/policy.bin"
   echo "Removed, including enrolled fingers. (The pairing key and calibration stay for fppair/fpmatch.)"
 else
   echo "Removed. Enrolled fingers kept in $HOME_DIR/users (sudo hfp-uninstall --purge removes them)."
 fi
+echo "Stored login passwords were removed from the System keychain."

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- HackintoshFP lock-screen agent: runs in each user's GUI session. Installed to /Library/LaunchAgents. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.hackintoshfp.agent</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/hack-touchid/HFPAgent.app/Contents/MacOS/hfp-agent</string>
+  </array>
+
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>

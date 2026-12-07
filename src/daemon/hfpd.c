@@ -28,6 +28,11 @@
 #include "hfp_store.h"
 #include "hfp_policy.h"
 #include "hfpd_sys.h"
+#include "hfpd_secret.h"
+#include "hfpd_peer.h"
+#include "hfpd_prompt.h"
+#include <grp.h>
+#include <membership.h>
 #include "fp_usb.h"
 #include "fp_enroll.h"
 
@@ -61,20 +66,48 @@ static int              g_first_console = 1;  /* the first session since boot no
 static int              g_device_ok = -1;     /* last known: -1 unknown, 0 missing, 1 ok */
 static int              g_paired = -1;
 static unsigned         g_idle_gen;           /* sensor queue */
+static volatile int     g_sleeping;           /* between "will sleep" and the wake re-check */
+static volatile time_t  g_sleep_at;
+/* "going to sleep" expires on its own (by the wall clock), in case a wake event is missed */
+#define SLEEPING() (g_sleeping && time(NULL) - g_sleep_at < 60)
 
-enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY };
+enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE };
+
+#define AUTH_TIMEOUT   20      /* admin dialogs: then the normal password dialog */
+#define AUTH_TRIES     3       /* wrong fingers allowed there */
+#define REUSE_SECONDS  15      /* one touch covers the follow-up requests of one action */
+#define REUSE_MAX      6
 
 typedef struct op {
     int               kind;
     xpc_connection_t  conn;
     xpc_object_t      req;
-    uid_t             uid;          /* target user (verify/enroll) */
+    uid_t             uid;          /* target user (verify/enroll/unlock) */
     char              user[64];
     char              label[HFP_LABEL_MAX + 1];
     int               timeout, tries, presses;
+    char              right[256], client[1024];   /* authorize */
+    int64_t           client_pid;
+    hfp_prompt       *prompt;
+    unsigned          gen;
 } op;
 
 static op *g_busy;                            /* main queue */
+static unsigned g_op_gen;                     /* main queue */
+
+/* a fingerprint unlock just happened: that unlock is not a password use */
+static pthread_mutex_t g_misc_lock = PTHREAD_MUTEX_INITIALIZER;
+static uid_t  g_finger_unlock_uid = (uid_t)-1;
+static time_t g_finger_unlock_at;
+
+/* the last admin approval, for follow-up requests from the same app (g_misc_lock) */
+static struct {
+    char    user[64], client[1024];
+    int64_t pid;
+    uid_t   console;
+    time_t  when;
+    int     uses;
+} g_reuse;
 
 /* wrong-password throttling, per user (main queue) */
 typedef struct { uid_t uid; int wrong; time_t first, until; } pw_throttle;
@@ -103,6 +136,16 @@ static void policy_password(uid_t uid, const char *why)
     policy_save_locked();
     pthread_mutex_unlock(&g_policy_lock);
     logf_("password used by uid %u (%s): fingerprint enabled", (unsigned)uid, why);
+}
+
+static int user_is_admin(uid_t uid)
+{
+    struct group *g = getgrnam("admin");
+    uuid_t uu, gu;
+    int member = 0;
+    if (!g || mbr_uid_to_uuid(uid, uu) != 0 || mbr_gid_to_uuid(g->gr_gid, gu) != 0)
+        return 0;
+    return mbr_check_membership(uu, gu, &member) == 0 && member;
 }
 
 /* ------------------------------------------------------------ replies */
@@ -220,12 +263,11 @@ static pw_throttle *throttle_for(uid_t uid)
     return free_slot;
 }
 
-/* Check the password a non-root caller sent. Replies on failure. 0 = ok. */
-static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, const char *user,
-                            const char *why)
+/* Check a password against the account, with throttling. Replies on failure.
+ * On success it counts as using the password (fingerprint back on). 0 = ok. */
+static int check_password_req(xpc_connection_t c, xpc_object_t req, uid_t uid, const char *user,
+                              const char *why)
 {
-    if (xpc_connection_get_euid(c) == 0 && !xpc_dictionary_get_string(req, HFP_KEY_PASSWORD))
-        return 0;                                   /* root may act without one */
     pw_throttle *t = throttle_for(uid);
     time_t now = time(NULL);
     if (t->until > now) {
@@ -251,6 +293,15 @@ static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, con
     return 0;
 }
 
+/* Non-root callers must send their password; root may act without one. */
+static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, const char *user,
+                            const char *why)
+{
+    if (xpc_connection_get_euid(c) == 0 && !xpc_dictionary_get_string(req, HFP_KEY_PASSWORD))
+        return 0;
+    return check_password_req(c, req, uid, user, why);
+}
+
 /* ---------------------------------------------------------- sensor ops */
 
 static void schedule_idle_close(void)
@@ -268,12 +319,18 @@ static void ev_cb(void *ctx, const hfp_event *e)
 {
     op *o = ctx;
     send_event(o->conn, e);
+    if (o->prompt && !strcmp(e->ev, HFP_EV_RETRY)) {
+        char msg[400];
+        snprintf(msg, sizeof(msg), "Not recognised - try again (%d of %d).\n\nOr choose Use Password.",
+                 e->stage + 1, e->stages);
+        hfp_prompt_update(o->prompt, msg);
+    }
 }
 
 static int fail_cb(void *ctx)
 {
     op *o = ctx;
-    if (o->kind != OP_VERIFY)
+    if (o->kind != OP_VERIFY && o->kind != OP_UNLOCK)
         return 0;
     pthread_mutex_lock(&g_policy_lock);
     int st = hfp_policy_failed(&g_policy, o->uid, now_s());
@@ -284,9 +341,105 @@ static int fail_cb(void *ctx)
 
 static void op_free(op *o)
 {
+    if (o->prompt)
+        hfp_prompt_close(o->prompt);
     xpc_release(o->conn);
     xpc_release(o->req);
     free(o);
+}
+
+/* unlock: after a match for the locked console user, hand the stored password to the agent */
+static void release_password(op *o)
+{
+    hfp_console cs = hfp_console_get();
+    if (cs.uid != o->uid || !cs.locked) {
+        reply_error(o->conn, o->req, HFP_ERR_NOT_LOCKED, "the screen is no longer locked for this user");
+        return;
+    }
+    int missing = 0;
+    char *pw = hfp_secret_load(o->user, &missing);
+    if (!pw) {
+        reply_error(o->conn, o->req, missing ? HFP_ERR_NO_PASSWORD : HFP_ERR_STORAGE,
+                    missing ? "no stored password - run: hfpctl password set" : "cannot read the stored password");
+        return;
+    }
+    if (!hfp_check_password(o->user, pw)) {
+        hfp_secret_free(pw);
+        reply_error(o->conn, o->req, HFP_ERR_PASSWORD_OUTDATED,
+                    "the stored password no longer works - run: hfpctl password set");
+        return;
+    }
+    pthread_mutex_lock(&g_misc_lock);
+    g_finger_unlock_uid = o->uid;
+    g_finger_unlock_at = time(NULL);
+    pthread_mutex_unlock(&g_misc_lock);
+    xpc_object_t rep = reply_new(o->req);
+    xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, true);
+    xpc_dictionary_set_string(rep, HFP_KEY_PASSWORD, pw);
+    hfp_secret_free(pw);
+    reply_send(o->conn, rep);
+    logf_("unlock: fingerprint matched for %s - password released to the agent", o->user);
+}
+
+/* authorize: an administrator's finger matched - their password, for macOS to verify */
+static void release_admin_password(op *o, uid_t uid)
+{
+    struct passwd *pwd = getpwuid(uid);
+    if (!pwd || !user_is_admin(uid)) {
+        reply_error(o->conn, o->req, HFP_ERR_NOT_ADMIN, "%s is not an administrator",
+                    pwd ? pwd->pw_name : "the matched user");
+        return;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "%s", pwd->pw_name);
+    int missing = 0;
+    char *pw = hfp_secret_load(name, &missing);
+    if (!pw) {
+        reply_error(o->conn, o->req, missing ? HFP_ERR_NO_PASSWORD : HFP_ERR_STORAGE,
+                    "no usable stored password for %s", name);
+        return;
+    }
+    if (!hfp_check_password(name, pw)) {
+        hfp_secret_free(pw);
+        reply_error(o->conn, o->req, HFP_ERR_PASSWORD_OUTDATED, "the stored password of %s no longer works", name);
+        return;
+    }
+    xpc_object_t rep = reply_new(o->req);
+    xpc_dictionary_set_string(rep, HFP_KEY_USER, name);
+    xpc_dictionary_set_string(rep, HFP_KEY_PASSWORD, pw);
+    hfp_secret_free(pw);
+    reply_send(o->conn, rep);
+    logf_("authorize: fingerprint matched admin %s for %s - password released to the plugin",
+          name, o->right[0] ? o->right : "?");
+    pthread_mutex_lock(&g_misc_lock);
+    memset(&g_reuse, 0, sizeof(g_reuse));
+    if (o->client[0] && o->client_pid > 0) {      /* otherwise follow-ups can't be told apart */
+        snprintf(g_reuse.user, sizeof(g_reuse.user), "%s", name);
+        snprintf(g_reuse.client, sizeof(g_reuse.client), "%s", o->client);
+        g_reuse.pid = o->client_pid;
+        g_reuse.console = hfp_console_get().uid;
+        g_reuse.when = time(NULL);
+    }
+    pthread_mutex_unlock(&g_misc_lock);
+}
+
+static void reply_match(op *o, const hfp_cand *m, int score)
+{
+    char label[HFP_LABEL_MAX + 1] = "";
+    hfp_finger f[HFP_FINGERS_MAX];
+    int nf = hfp_store_list(m->uid, f, HFP_FINGERS_MAX);
+    for (int i = 0; i < nf; i++)
+        if (f[i].id == m->id) snprintf(label, sizeof(label), "%s", f[i].label);
+    struct passwd *pw = getpwuid(m->uid);
+    xpc_object_t rep = reply_new(o->req);
+    xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, true);
+    xpc_dictionary_set_string(rep, HFP_KEY_USER, pw ? pw->pw_name : "");
+    xpc_dictionary_set_int64(rep, HFP_KEY_ID, m->id);
+    xpc_dictionary_set_string(rep, HFP_KEY_LABEL, label);
+    xpc_dictionary_set_int64(rep, HFP_KEY_SCORE, score);
+    reply_send(o->conn, rep);
+    logf_("%s: match for %s (finger %d, score %d)",
+          o->kind == OP_VERIFY ? "verify" : "identify", pw ? pw->pw_name : "?", m->id, score);
 }
 
 /* Runs on the sensor queue; always replies. */
@@ -318,11 +471,17 @@ static void run_op(op *o)
         int n = 0;
         uid_t users[64];
         int nu = 0;
-        if (o->kind == OP_VERIFY) { users[0] = o->uid; nu = 1; }
+        if (o->kind == OP_VERIFY || o->kind == OP_UNLOCK) { users[0] = o->uid; nu = 1; }
         else nu = hfp_store_users(users, 64);
         for (int u = 0; u < nu; u++) {
-            if (o->kind == OP_IDENTIFY && policy_state(users[u]) != HFP_POL_OK)
+            if ((o->kind == OP_IDENTIFY || o->kind == OP_AUTHORIZE) &&
+                policy_state(users[u]) != HFP_POL_OK)
                 continue;                                /* that user must type a password */
+            if (o->kind == OP_AUTHORIZE) {
+                struct passwd *pw = getpwuid(users[u]);
+                if (!pw || !user_is_admin(users[u]) || !hfp_secret_exists(pw->pw_name))
+                    continue;                            /* can't approve admin requests */
+            }
             hfp_finger f[HFP_FINGERS_MAX];
             int nf = hfp_store_list(users[u], f, HFP_FINGERS_MAX);
             for (int i = 0; i < nf && n < 256; i++) {
@@ -335,9 +494,13 @@ static void run_op(op *o)
             }
         }
         if (n == 0) {
-            reply_error(o->conn, o->req, HFP_ERR_NO_PRINTS, "no fingerprints enrolled");
+            reply_error(o->conn, o->req, HFP_ERR_NO_PRINTS,
+                        o->kind == OP_AUTHORIZE ? "no administrator with fingers and a stored password"
+                                                : "no fingerprints enrolled");
         } else {
             int match = -1, score = 0;
+            /* the lock screen can wait a long time: don't recalibrate every few seconds */
+            g_engine.press_quiet_ms = o->kind == OP_UNLOCK ? 30000 : 5000;
             r = hfp_engine_verify(&g_engine, cands, n, o->timeout, o->tries, ev_cb,
                                   fail_cb, o, &match, &score);
             if (r == 0 && match >= 0) {
@@ -348,30 +511,25 @@ static void run_op(op *o)
                 hfp_policy_matched(&g_policy, m->uid);
                 policy_save_locked();
                 pthread_mutex_unlock(&g_policy_lock);
-                char label[HFP_LABEL_MAX + 1] = "";
-                hfp_finger f[HFP_FINGERS_MAX];
-                int nf = hfp_store_list(m->uid, f, HFP_FINGERS_MAX);
-                for (int i = 0; i < nf; i++)
-                    if (f[i].id == m->id) snprintf(label, sizeof(label), "%s", f[i].label);
-                struct passwd *pw = getpwuid(m->uid);
-                xpc_object_t rep = reply_new(o->req);
-                xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, true);
-                xpc_dictionary_set_string(rep, HFP_KEY_USER, pw ? pw->pw_name : "");
-                xpc_dictionary_set_int64(rep, HFP_KEY_ID, m->id);
-                xpc_dictionary_set_string(rep, HFP_KEY_LABEL, label);
-                xpc_dictionary_set_int64(rep, HFP_KEY_SCORE, score);
-                reply_send(o->conn, rep);
-                logf_("%s: match for %s (finger %d, score %d)",
-                      o->kind == OP_VERIFY ? "verify" : "identify", pw ? pw->pw_name : "?",
-                      m->id, score);
+                if (o->kind == OP_UNLOCK)
+                    release_password(o);
+                else if (o->kind == OP_AUTHORIZE)
+                    release_admin_password(o, m->uid);
+                else
+                    reply_match(o, m, score);
+            } else if (r == HFP_E_NO_MATCH && o->kind == OP_AUTHORIZE) {
+                reply_error(o->conn, o->req, HFP_ERR_FAILED, "no administrator's finger recognised");
+                logf_("authorize: no enrolled admin finger after %d tries", o->tries);
             } else if (r == HFP_E_NO_MATCH) {
                 xpc_object_t rep = reply_new(o->req);
                 xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, false);
                 reply_send(o->conn, rep);
-                logf_("%s: no match", o->kind == OP_VERIFY ? "verify" : "identify");
+                logf_("%s: no match", o->kind == OP_UNLOCK ? "unlock" :
+                                     o->kind == OP_VERIFY ? "verify" : "identify");
             } else if (r == HFP_E_STOPPED) {
                 reply_pw_required(o->conn, o->req, policy_state(o->uid));
-                logf_("verify: too many attempts for %s - password required", o->user);
+                logf_("%s: too many attempts for %s - password required",
+                      o->kind == OP_UNLOCK ? "unlock" : "verify", o->user);
             } else {
                 reply_error(o->conn, o->req, engine_err_code(r), "%s",
                             g_engine.err[0] ? g_engine.err : "no finger read");
@@ -388,6 +546,7 @@ static void run_op(op *o)
 
 static void start_op(op *o)
 {
+    o->gen = ++g_op_gen;
     g_busy = o;
     g_engine.cancel = 0;
     dispatch_async(q_sensor, ^{
@@ -416,6 +575,8 @@ static void do_status(xpc_connection_t c, xpc_object_t req)
     xpc_dictionary_set_bool(r, HFP_KEY_PW_REQUIRED, st != HFP_POL_OK);
     if (st != HFP_POL_OK)
         xpc_dictionary_set_string(r, HFP_KEY_REASON, hfp_policy_reason(st));
+    struct passwd *me = getpwuid(caller);
+    xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, me && hfp_secret_exists(me->pw_name));
     reply_send(c, r);
 }
 
@@ -438,6 +599,7 @@ static void do_list(xpc_connection_t c, xpc_object_t req)
     xpc_object_t r = reply_new(req);
     xpc_dictionary_set_string(r, HFP_KEY_USER, name);
     xpc_dictionary_set_value(r, HFP_KEY_FINGERS, arr);
+    xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, hfp_secret_exists(name) != 0);
     xpc_release(arr);
     int st = policy_state(uid);
     xpc_dictionary_set_bool(r, HFP_KEY_PW_REQUIRED, st != HFP_POL_OK);
@@ -454,7 +616,7 @@ static int clamp(int64_t v, int lo, int hi, int def)
 
 static void do_sensor_op(xpc_connection_t c, xpc_object_t req, int kind)
 {
-    if (g_busy) {
+    if (g_busy || SLEEPING()) {
         reply_error(c, req, HFP_ERR_BUSY, "the reader is busy");
         return;
     }
@@ -586,6 +748,194 @@ static void do_repair(xpc_connection_t c, xpc_object_t req)
     });
 }
 
+
+/* ------------------------------------------- stored password, lock screen, admin */
+
+static void do_password_set(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t uid; char name[64];
+    if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
+        return;
+    if (check_password_req(c, req, uid, name, "password set") != 0)   /* root too: it must be right */
+        return;
+    if (hfp_secret_store(name, xpc_dictionary_get_string(req, HFP_KEY_PASSWORD)) != 0) {
+        reply_error(c, req, HFP_ERR_STORAGE, "could not store the password in the System keychain");
+        return;
+    }
+    logf_("stored the login password of %s (lock screen / admin dialogs)", name);
+    reply_send(c, reply_new(req));
+}
+
+static void do_password_check(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t uid; char name[64];
+    if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
+        return;
+    int stored = hfp_secret_exists(name), valid = 0;
+    if (stored) {
+        char *pw = hfp_secret_load(name, NULL);
+        valid = pw && hfp_check_password(name, pw);
+        hfp_secret_free(pw);
+    }
+    xpc_object_t r = reply_new(req);
+    xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, stored != 0);
+    xpc_dictionary_set_bool(r, HFP_KEY_PW_VALID, valid != 0);
+    reply_send(c, r);
+}
+
+static void do_password_clear(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t uid; char name[64];
+    if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
+        return;
+    if (hfp_secret_clear(name) != 0) {
+        reply_error(c, req, HFP_ERR_STORAGE, "could not remove the stored password");
+        return;
+    }
+    logf_("removed the stored password of %s", name);
+    reply_send(c, reply_new(req));
+}
+
+static void do_agent_hello(xpc_connection_t c, xpc_object_t req)
+{
+    char why[300] = "";
+    uid_t euid = 0; pid_t pid = 0;
+    if (!hfp_peer_is_agent(c, &euid, &pid, why, sizeof(why))) {
+        logf_("agent check FAILED for pid %d (uid %u): %s", (int)pid, (unsigned)euid, why);
+        reply_error(c, req, HFP_ERR_PERMISSION, "%s", why);
+        return;
+    }
+    logf_("agent verified: pid %d, uid %u", (int)pid, (unsigned)euid);
+    reply_send(c, reply_new(req));
+}
+
+/* Only the verified agent, for the console user, while the screen is locked. */
+static void do_unlock(xpc_connection_t c, xpc_object_t req)
+{
+    char why[300] = "";
+    uid_t euid = 0; pid_t pid = 0;
+    if (!hfp_peer_is_agent(c, &euid, &pid, why, sizeof(why))) {
+        logf_("unlock refused for pid %d: %s", (int)pid, why);
+        reply_error(c, req, HFP_ERR_PERMISSION, "%s", why);
+        return;
+    }
+    hfp_console cs = hfp_console_get();
+    if (cs.uid != euid || !cs.locked) {
+        reply_error(c, req, HFP_ERR_NOT_LOCKED, "the screen is not locked for uid %u", (unsigned)euid);
+        return;
+    }
+    struct passwd *pw = getpwuid(euid);
+    if (!pw || !hfp_secret_exists(pw->pw_name)) {
+        reply_error(c, req, HFP_ERR_NO_PASSWORD, "no stored password - run: hfpctl password set");
+        return;
+    }
+    int st = policy_state(euid);
+    if (st != HFP_POL_OK) {                     /* Touch ID's rules: the lock screen wants the password */
+        reply_pw_required(c, req, st);
+        return;
+    }
+    if (g_busy || SLEEPING()) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
+    op *o = calloc(1, sizeof(*o));
+    if (!o) { reply_error(c, req, HFP_ERR_FAILED, "out of memory"); return; }
+    o->kind = OP_UNLOCK;
+    o->uid = euid;
+    snprintf(o->user, sizeof(o->user), "%s", pw->pw_name);
+    o->timeout = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TIMEOUT), 3, HFP_TIMEOUT_MAX, 60);
+    o->tries = 1;                               /* the agent counts the wrong fingers */
+    o->conn = xpc_retain(c);
+    o->req = xpc_retain(req);
+    start_op(o);
+}
+
+static void on_prompt_button(void *ctx)
+{
+    unsigned gen = (unsigned)(uintptr_t)ctx;
+    dispatch_async(q_main, ^{
+        if (g_busy && g_busy->gen == gen) {
+            g_engine.cancel = 1;
+            logf_("authorize: 'Use Password' chosen");
+        }
+    });
+}
+
+/* Root only (the plugin runs as root in authorizationhost), and only with someone at the
+ * console with the screen unlocked: admin dialogs are for the person at the Mac. */
+static void do_authorize(xpc_connection_t c, xpc_object_t req)
+{
+    if (xpc_connection_get_euid(c) != 0) {
+        reply_error(c, req, HFP_ERR_PERMISSION, "authorize is only available to root");
+        return;
+    }
+    hfp_console cs = hfp_console_get();
+    if (cs.uid == HFP_NO_CONSOLE_USER || cs.locked) {
+        reply_error(c, req, HFP_ERR_NO_CONSOLE, "nobody is at the console with the screen unlocked");
+        return;
+    }
+    const char *right = xpc_dictionary_get_string(req, HFP_KEY_RIGHT);
+    const char *client = xpc_dictionary_get_string(req, HFP_KEY_CLIENT);
+    int64_t cpid = xpc_dictionary_get_int64(req, HFP_KEY_CLIENT_PID);
+    logf_("authorize: %s requested by %s (pid %lld, submitted by pid %lld)", right ? right : "?",
+          client ? client : "?", (long long)cpid,
+          (long long)xpc_dictionary_get_int64(req, HFP_KEY_CALLER_PID));
+
+    /* the follow-up requests of one action, moments after a touch */
+    char ruser[64] = "";
+    pthread_mutex_lock(&g_misc_lock);
+    if (g_reuse.user[0] && client && cpid > 0 && cpid == g_reuse.pid && cs.uid == g_reuse.console &&
+        !strcmp(client, g_reuse.client) && g_reuse.uses < REUSE_MAX &&
+        time(NULL) - g_reuse.when <= REUSE_SECONDS) {
+        snprintf(ruser, sizeof(ruser), "%s", g_reuse.user);
+        g_reuse.uses++;
+    }
+    pthread_mutex_unlock(&g_misc_lock);
+    if (ruser[0]) {
+        struct passwd *pwd = getpwnam(ruser);
+        char *pw = pwd && user_is_admin(pwd->pw_uid) ? hfp_secret_load(ruser, NULL) : NULL;
+        if (pw && hfp_check_password(ruser, pw)) {
+            xpc_object_t r = reply_new(req);
+            xpc_dictionary_set_bool(r, HFP_KEY_REUSED, true);
+            xpc_dictionary_set_string(r, HFP_KEY_USER, ruser);
+            xpc_dictionary_set_string(r, HFP_KEY_PASSWORD, pw);
+            hfp_secret_free(pw);
+            reply_send(c, r);
+            logf_("authorize: %s approved for %s from the touch moments ago", right ? right : "?", ruser);
+            return;
+        }
+        hfp_secret_free(pw);
+        pthread_mutex_lock(&g_misc_lock);
+        memset(&g_reuse, 0, sizeof(g_reuse));
+        pthread_mutex_unlock(&g_misc_lock);
+    }
+
+    if (g_busy || SLEEPING()) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
+    op *o = calloc(1, sizeof(*o));
+    if (!o) { reply_error(c, req, HFP_ERR_FAILED, "out of memory"); return; }
+    o->kind = OP_AUTHORIZE;
+    o->timeout = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TIMEOUT), 3, HFP_TIMEOUT_MAX, AUTH_TIMEOUT);
+    o->tries = AUTH_TRIES;
+    snprintf(o->right, sizeof(o->right), "%s", right ? right : "");
+    snprintf(o->client, sizeof(o->client), "%s", client ? client : "");
+    o->client_pid = cpid;
+
+    /* "/System/Applications/System Settings.app" -> "System Settings" */
+    char app[256] = "";
+    if (client && *client) {
+        const char *b = strrchr(client, '/');
+        snprintf(app, sizeof(app), "%s", b ? b + 1 : client);
+        size_t l = strlen(app);
+        if (l > 4 && !strcmp(app + l - 4, ".app")) app[l - 4] = 0;
+    }
+    char msg[700];
+    snprintf(msg, sizeof(msg), "Touch the fingerprint reader to approve.\n\n%s%s%s\n\nOr choose Use Password.",
+             app, app[0] ? " - " : "", right && *right ? right : "administrator access");
+    unsigned gen = g_op_gen + 1;               /* start_op gives the op this number */
+    o->prompt = hfp_prompt_show("Fingerprint", msg, "Use Password", o->timeout,
+                                on_prompt_button, (void *)(uintptr_t)gen);
+    o->conn = xpc_retain(c);
+    o->req = xpc_retain(req);
+    start_op(o);
+}
+
 static void handle(xpc_connection_t c, xpc_object_t req)
 {
     const char *opn = xpc_dictionary_get_string(req, HFP_KEY_OP);
@@ -600,6 +950,12 @@ static void handle(xpc_connection_t c, xpc_object_t req)
     else if (!strcmp(opn, HFP_OP_PASSWORD)) do_password(c, req);
     else if (!strcmp(opn, HFP_OP_CANCEL))   do_cancel(c, req);
     else if (!strcmp(opn, HFP_OP_REPAIR))   do_repair(c, req);
+    else if (!strcmp(opn, HFP_OP_PW_SET))   do_password_set(c, req);
+    else if (!strcmp(opn, HFP_OP_PW_CHECK)) do_password_check(c, req);
+    else if (!strcmp(opn, HFP_OP_PW_CLEAR)) do_password_clear(c, req);
+    else if (!strcmp(opn, HFP_OP_AGENT_HELLO)) do_agent_hello(c, req);
+    else if (!strcmp(opn, HFP_OP_UNLOCK))   do_unlock(c, req);
+    else if (!strcmp(opn, HFP_OP_AUTHORIZE)) do_authorize(c, req);
     else reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown op '%s'", opn);
 }
 
@@ -630,8 +986,14 @@ static void console_poll(void)
             policy_password(now.uid, "login");
         g_first_console = 0;
     } else if (now.uid == was.uid && was.locked && !now.locked) {
-        /* unlocked without us (no lock-screen fingerprint yet): the password */
-        policy_password(now.uid, "screen unlock");
+        pthread_mutex_lock(&g_misc_lock);
+        int by_finger = g_finger_unlock_uid == now.uid && time(NULL) - g_finger_unlock_at < 30;
+        g_finger_unlock_uid = (uid_t)-1;
+        pthread_mutex_unlock(&g_misc_lock);
+        if (by_finger)
+            logf_("screen unlocked by fingerprint (uid %u)", (unsigned)now.uid);
+        else
+            policy_password(now.uid, "screen unlock");      /* typed at the lock screen */
     }
 }
 
@@ -639,6 +1001,8 @@ static void on_power(int waking)
 {
     if (!waking) {
         /* stop anything running and let go of the reader before sleeping */
+        g_sleep_at = time(NULL);
+        g_sleeping = 1;
         g_engine.cancel = 1;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(q_sensor, ^{
@@ -659,6 +1023,7 @@ static void on_power(int waking)
         g_paired = r == 0;
         if (rep) logf_("wake: reader re-paired to macOS");
         else if (r) logf_("wake: pairing check failed: %s", g_engine.err);
+        g_sleeping = 0;
     });
 }
 

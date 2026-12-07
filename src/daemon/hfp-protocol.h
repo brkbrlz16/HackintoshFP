@@ -35,11 +35,14 @@
  *   enroll:  "id", "label"
  *   verify / identify: "matched" bool; when matched "user", "id", "label", "score" int64
  *   repair:  "repaired" bool
+ *   password-check: "password-stored", "password-valid"
+ *   unlock:  "matched" bool, and when matched "password" (agent only)
+ *   authorize: "user", "password", "reused" bool (plugin only)
  */
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.11.1"
+#define HFP_VERSION        "0.12.0"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -47,6 +50,17 @@
 #define HFP_USERS_DIR      HFP_HOME "/users"
 #define HFP_POLICY_FILE    HFP_HOME "/policy.bin"
 #define HFP_LOG_DIR        "/Library/Logs/HackintoshFP"
+#define HFP_SUPPORT_DIR    "/Library/Application Support/HackintoshFP"
+
+/* Lock screen: the per-user agent, a background-only app (Accessibility lists it by name).
+ * The daemon gives the stored password to this program only. */
+#define HFP_AGENT_BUNDLE   HFP_HOME "/HFPAgent.app"
+#define HFP_AGENT_PATH     HFP_AGENT_BUNDLE "/Contents/MacOS/hfp-agent"
+#define HFP_AGENT_ID       "org.hackintoshfp.agent"
+
+/* The login password for the lock screen / admin dialogs: one System keychain item per user. */
+#define HFP_SECRET_SERVICE  "org.hackintoshfp.password"
+#define HFP_SECRET_KEYCHAIN "/Library/Keychains/System.keychain"
 
 #define HFP_TIMEOUT_DEFAULT 30
 #define HFP_TIMEOUT_MAX     120
@@ -83,6 +97,13 @@
 #define HFP_KEY_SCREEN_LOCKED "screen-locked"
 #define HFP_KEY_PW_REQUIRED   "password-required"
 #define HFP_KEY_REPAIRED  "repaired"
+#define HFP_KEY_PW_STORED "password-stored"
+#define HFP_KEY_PW_VALID  "password-valid"
+#define HFP_KEY_RIGHT     "right"        /* authorize: the right being requested */
+#define HFP_KEY_CLIENT    "client"       /* authorize: path of the app asking */
+#define HFP_KEY_CLIENT_PID "client-pid"  /* authorize: that app's pid (0 = unknown) */
+#define HFP_KEY_CALLER_PID "caller-pid"  /* authorize: process that submitted it (log only) */
+#define HFP_KEY_REUSED    "reused"       /* authorize: approved from the touch moments ago */
 
 /* operations */
 #define HFP_OP_STATUS    "status"     /* anyone */
@@ -95,6 +116,15 @@
 #define HFP_OP_PASSWORD  "password"   /* own user, root: any - re-enables fingerprint */
 #define HFP_OP_CANCEL    "cancel"     /* the client running the operation, or root */
 #define HFP_OP_REPAIR    "repair"     /* root - re-pair the reader now if it isn't ours */
+#define HFP_OP_PW_SET    "password-set"    /* own user, root: any - check it, store it */
+#define HFP_OP_PW_CHECK  "password-check"  /* own user, root: any - stored? still right? */
+#define HFP_OP_PW_CLEAR  "password-clear"  /* own user, root: any */
+#define HFP_OP_AGENT_HELLO "agent-hello"   /* the agent at login: the daemon checks it, logs it */
+#define HFP_OP_UNLOCK    "unlock"     /* the agent only, for the locked console user: wait for a
+                                       * matching finger, reply with "password" to type */
+#define HFP_OP_AUTHORIZE "authorize"  /* root only (the authorization plugin): prompt on screen,
+                                       * match an administrator's finger, reply "user" + "password"
+                                       * for macOS to verify (builtin:authenticate) */
 
 /* events */
 #define HFP_EV_PLACE       "place"
@@ -117,6 +147,11 @@
 #define HFP_ERR_BAD_PASSWORD      "bad-password"
 #define HFP_ERR_LOCKED_OUT        "locked-out"        /* too many wrong passwords: wait */
 #define HFP_ERR_PASSWORD_REQUIRED "password-required" /* Apple's rules: see "reason" */
+#define HFP_ERR_NO_PASSWORD       "no-password"       /* nothing stored for lock screen / admin */
+#define HFP_ERR_PASSWORD_OUTDATED "password-outdated" /* stored one no longer works */
+#define HFP_ERR_NOT_LOCKED        "not-locked"        /* unlock: not the locked console user */
+#define HFP_ERR_NOT_ADMIN         "not-admin"
+#define HFP_ERR_NO_CONSOLE        "no-console"        /* authorize: nobody at an unlocked console */
 
 /* why the password is required (Touch ID's rules) */
 #define HFP_REASON_RESTART  "restart"    /* not since this startup */

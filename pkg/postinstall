@@ -1,19 +1,39 @@
 #!/bin/bash
-# Fix ownership/permissions (the module is loaded into sudo as root), then start the daemon.
-set -e
+# Fix ownership/permissions (the sudo module, plugin and agent are trusted as root-owned),
+# sign the agent with this Mac's certificate, then start the daemon and the agent.
 HOME_DIR=/usr/local/hack-touchid
 PLIST=/Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
+AGENT_PLIST=/Library/LaunchAgents/org.hackintoshfp.agent.plist
+PLUGIN=/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
 
-chown -R root:wheel "$HOME_DIR/bin" "$HOME_DIR/lib" "$PLIST"
+chown -R root:wheel "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app" "$PLUGIN" "$PLIST" "$AGENT_PLIST"
 chmod 755 "$HOME_DIR" "$HOME_DIR/bin" "$HOME_DIR/lib"
 chmod 755 "$HOME_DIR"/bin/*
 chmod 444 "$HOME_DIR/lib/pam_hfp.so"
-[ -d "$HOME_DIR/lib/libs" ] && chmod 755 "$HOME_DIR/lib/libs" && chmod 444 "$HOME_DIR"/lib/libs/* 2>/dev/null || true
-chmod 644 "$PLIST"
-mkdir -p /Library/Logs/HackintoshFP
-mkdir -p /usr/local/bin
-ln -sf "$HOME_DIR/bin/hfpctl" /usr/local/bin/hfpctl 2>/dev/null || true
-ln -sf "$HOME_DIR/bin/hfp-sudo" /usr/local/bin/hfp-sudo 2>/dev/null || true
+[ -d "$HOME_DIR/lib/libs" ] && chmod 755 "$HOME_DIR/lib/libs" && chmod 444 "$HOME_DIR"/lib/libs/* 2>/dev/null
+chmod -R go-w "$HOME_DIR/HFPAgent.app" "$PLUGIN"
+chmod 644 "$PLIST" "$AGENT_PLIST"
+xattr -dr com.apple.quarantine "$HOME_DIR/HFPAgent.app" "$PLUGIN" 2>/dev/null || true
+mkdir -p /Library/Logs/HackintoshFP /usr/local/bin
+for t in hfpctl hfp-sudo hfp-admin; do ln -sf "$HOME_DIR/bin/$t" "/usr/local/bin/$t" 2>/dev/null || true; done
+
+# A signature that stays the same across upgrades, so Accessibility doesn't need granting again.
+"$HOME_DIR/bin/hfp-sign" sign "$HOME_DIR/HFPAgent.app" \
+  || echo "note: the agent keeps its ad-hoc signature (Accessibility may need granting again after upgrades)"
 
 launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl kickstart -k system/org.hackintoshfp.hfpd || true
+
+CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+if [ "$CONSOLE_UID" != 0 ]; then
+  launchctl bootout "gui/$CONSOLE_UID/org.hackintoshfp.agent" 2>/dev/null || true
+  # loading into a user's GUI session from root can fail right after install; as that user works
+  launchctl bootstrap "gui/$CONSOLE_UID" "$AGENT_PLIST" 2>/dev/null \
+    || launchctl asuser "$CONSOLE_UID" sudo -u "#$CONSOLE_UID" launchctl bootstrap "gui/$CONSOLE_UID" "$AGENT_PLIST" 2>/dev/null \
+    || echo "note: the lock-screen agent starts at your next login"
+fi
+
+# Admin dialogs turned on earlier: prove macOS still loads the new plugin.
+if ls "/Library/Application Support/HackintoshFP/authdb/"*.plist >/dev/null 2>&1; then
+  "$HOME_DIR/bin/hfp-admin" selftest || echo "WARNING: admin dialogs may not use the fingerprint - run: sudo hfp-admin disable"
+fi
 exit 0
