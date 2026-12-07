@@ -1186,9 +1186,41 @@ static void test_engine(void)
     unlink(key); unlink(basep);
 }
 
+
+/* 0.11.1: a quick tap's lift reading (finger still partly on) must not become the baseline */
+static void test_lift_reading(void)
+{
+    mock_dev m; fp_io io; fp_sensor_state st;
+    memset(&st, 0, sizeof(st)); st.fdt_delta = 21; st.w = FP_IMG_W; st.h = FP_IMG_H;
+    mock_init(&m); mock_attach(&m, &io);
+    m.manual_sample = 1;
+    CHECK(fp_fdt_sample_base(NULL, &io, &st) == 0);        /* table from raw 0x0140 */
+    uint8_t before[12]; memcpy(before, st.down_base, 12);
+    uint8_t raw[12];
+    for (int i = 0; i < 12; i += 2) { raw[i] = 0x50; raw[i + 1] = 0x01; }   /* 0x150: +8 */
+    CHECK(fp_fdt_lift_reading_ok(&st, raw));               /* small drift: follow it */
+    for (int i = 0; i < 12; i += 2) { raw[i] = 0xC0; raw[i + 1] = 0x01; }   /* 0x1C0: +64 */
+    CHECK(!fp_fdt_lift_reading_ok(&st, raw));              /* finger still partly on */
+    raw[4] = 0x40; raw[5] = 0x01;
+    CHECK(!fp_fdt_lift_reading_ok(&st, raw));              /* one bad channel is enough */
+
+    /* through the lift wait: the suspicious reading is ignored, the good one learned */
+    st.base_dirty = 0;
+    mock_push_fdt_raw(&m, 0x200, 0x01C0);
+    CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 1000) == 0);   /* still a lift */
+    CHECK(memcmp(st.down_base, before, 12) == 0 && !st.base_dirty);
+    mock_push_fdt_raw(&m, 0x200, 0x0148);
+    CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 1000) == 0);
+    CHECK(memcmp(st.down_base, before, 12) != 0 && st.base_dirty);
+    /* no table yet: nothing to compare with, nothing learned from a lift */
+    fp_sensor_state empty; memset(&empty, 0, sizeof(empty));
+    CHECK(!fp_fdt_lift_reading_ok(&empty, raw));
+}
+
 int main(void)
 {
     test_no_hang_with_finger_on();
+    test_lift_reading();
     test_store();
     test_policy();
     test_engine();

@@ -313,6 +313,34 @@ static int fdt_learn_down(fp_sensor_state *st, const uint8_t raw[12])
     return 0;
 }
 
+/* A lift event carries a fresh no-finger reading, which tracks slow drift.
+ * But on a quick tap the event can fire while the finger is still partly on
+ * the sensor; learning that reading would hide the next press (the reader
+ * compares against it and sees no change). So only follow small moves: each
+ * channel within half the reader's own finger threshold of the current table.
+ * A larger real drift is caught by the press wait's recalibration. */
+int fp_fdt_lift_reading_ok(const fp_sensor_state *st, const uint8_t raw[12])
+{
+    if (!st->base_valid || !fdt_base_check(raw))
+        return 0;
+    int lim = (st->fdt_delta ? st->fdt_delta : 21) / 2;
+    if (lim < 3) lim = 3;
+    for (int i = 0; i < 12; i += 2) {
+        int now = (int)(((uint16_t)(raw[i] | (raw[i + 1] << 8))) >> 1);
+        int cur = (int)(((uint16_t)(st->down_base[i] | (st->down_base[i + 1] << 8))) >> 8);
+        if (now - cur > lim || cur - now > lim)
+            return 0;
+    }
+    return 1;
+}
+
+static int fdt_learn_lift(fp_sensor_state *st, const uint8_t raw[12])
+{
+    if (!fp_fdt_lift_reading_ok(st, raw))
+        return -1;
+    return fdt_learn_down(st, raw);
+}
+
 static int fdt_learn_up(fp_sensor_state *st, const uint8_t raw[12], uint16_t touchflag)
 {
     uint8_t delta = st->fdt_delta ? st->fdt_delta : 21;
@@ -487,7 +515,7 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             if (plen >= 3 + 16) {
                 uint16_t tf = (uint16_t)(pl[3 + 2] | (pl[3 + 3] << 8));
                 if (irq == 2)      fdt_learn_up(st, &pl[3 + 4], tf);
-                else if (irq == 0x200 && fdt_learn_down(st, &pl[3 + 4]) == 0)
+                else if (irq == 0x200 && fdt_learn_lift(st, &pl[3 + 4]) == 0)
                     st->base_dirty = 1;    /* re-learned right after a lift: clean */
             }
             if (irq == 2 && !img_req) {       /* finger down: ask for the image */
@@ -589,7 +617,7 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
         int irq = fdt_irq_status(pl, plen);
         if (irq < 0)
             continue;              /* stray image/ack frame: ignore */
-        if (plen >= 3 + 16 && irq == 0x200 && fdt_learn_down(st, &pl[3 + 4]) == 0)
+        if (plen >= 3 + 16 && irq == 0x200 && fdt_learn_lift(st, &pl[3 + 4]) == 0)
             st->base_dirty = 1;    /* fresh no-finger reading, taken right after a lift */
         if (irq == 0x200)
             return 0;              /* finger lifted */

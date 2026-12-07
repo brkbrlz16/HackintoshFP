@@ -33,7 +33,7 @@ void hfp_engine_init(hfp_engine *e, const hfp_transport *tr, const char *key_pat
     e->dup_score = fp_enroll_dup_threshold();
     e->learn_min = fp_learn_min_score();
     e->threshold = fp_sigfm_threshold();
-    e->press_quiet_ms = 8000;
+    e->press_quiet_ms = 5000;
 }
 
 /* ---------------- key file ---------------- */

@@ -28,6 +28,7 @@
 static xpc_connection_t g_conn;
 static dispatch_queue_t g_q;
 static int g_last_stage = -1;
+static int g_enrolling, g_stage, g_stages;
 
 static void on_event(xpc_object_t ev)
 {
@@ -38,7 +39,11 @@ static void on_event(xpc_object_t ev)
     int64_t round = xpc_dictionary_get_int64(ev, HFP_KEY_ROUND);
     if (!e)
         return;
+    if (stages) { g_stage = (int)stage; g_stages = (int)stages; }
     if (!strcmp(e, HFP_EV_PLACE)) {
+        if (!stages && g_enrolling && g_stages) {      /* after a recalibration */
+            stage = g_stage; stages = g_stages;
+        }
         if (stages && round == 2 && g_last_stage < 0) {
             printf("\nAdjust your grip: now rest the edges of your fingertip on the reader\n"
                    "(left side, right side, tip).\n");
@@ -55,7 +60,7 @@ static void on_event(xpc_object_t ev)
     } else if (!strcmp(e, HFP_EV_RETRY)) {
         printf("    %s\n", msg ? msg : "try again");
     } else if (!strcmp(e, HFP_EV_CALIBRATING)) {
-        printf("    (not feeling a finger - if one is resting on the reader, lift it; recalibrating)\n");
+        printf("    (not feeling a finger - lift it completely for a second; recalibrating)\n");
     }
     fflush(stdout);
 }
@@ -140,6 +145,7 @@ int main(int argc, char **argv)
         xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_LIST);
     } else if (!strcmp(cmd, "enroll")) {
         xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_ENROLL);
+        g_enrolling = 1;
         for (; argi < argc; argi++) {
             if (!strcmp(argv[argi], "-n") && argi + 1 < argc)
                 xpc_dictionary_set_int64(m, HFP_KEY_PRESSES, atoi(argv[++argi]));

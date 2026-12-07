@@ -84,6 +84,11 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
 int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st);
 int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st);
 
+/* 1 if a finger-lift event's no-finger reading is close enough to the current
+ * table to learn from (a quick tap can report a reading taken with the finger
+ * still partly on). Exposed for tests. */
+int fp_fdt_lift_reading_ok(const fp_sensor_state *st, const uint8_t raw[12]);
+
 /* Host-side finger classification of a frame against the image baseline.
  * 1 finger, 2 void, 3 bad, 0 temperature-drift, -1 cannot judge. Exposed for
  * tests. */
