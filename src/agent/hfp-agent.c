@@ -79,9 +79,14 @@ static AXUIElementRef af_field;   /* the prompt field we asked about (retained) 
 static pid_t af_pid;
 static AXUIElementRef af_done;    /* field already handled (matched, missed or refused): skip */
 static time_t af_backoff_until;
+static int restart_pending;   /* exit soon so launchd starts us fresh (re-reads Accessibility) */
 
 static void start_unlock (void);
 static int screen_locked_now (void);
+static void schedule_restart (void);
+static void wake_display (void);
+static void send_cancel (void);
+#define send_cancel_now send_cancel
 static int field_still_focused (AXUIElementRef field, pid_t pid);
 
 static void __attribute__ ((format (printf, 1, 2)))
@@ -136,6 +141,43 @@ static void
 alert_sound (void)
 {
   AudioServicesPlayAlertSound (kSystemSoundID_UserPreferredAlert);
+}
+
+/* Any touch on a dark display wakes it, matched or not (as Touch ID does). */
+static void
+wake_display (void)
+{
+  CGEventSourceRef src;
+  int waited;
+
+  if (!CGDisplayIsAsleep (CGMainDisplayID ()))
+    return;
+  declare_user_activity ();
+  for (waited = 0; CGDisplayIsAsleep (CGMainDisplayID ()) && waited < 600; waited += 100)
+    usleep (100000);
+  if (!CGDisplayIsAsleep (CGMainDisplayID ()))
+    return;
+  src = CGEventSourceCreate (kCGEventSourceStatePrivate);
+  if (src)
+    {
+      post_key (src, KEY_SHIFT, 0);      /* a lone Shift types nothing */
+      CFRelease (src);
+    }
+}
+
+/* Exit a few seconds from now (on q); launchd's KeepAlive starts a fresh agent. */
+static void
+schedule_restart (void)
+{
+  if (restart_pending)
+    return;
+  restart_pending = 1;
+  dispatch_after (dispatch_time (DISPATCH_TIME_NOW, 6 * (int64_t) NSEC_PER_SEC), q, ^{
+    if (in_flight || af_in_flight)
+      send_cancel_now ();
+    logf_ ("restarting the helper (fresh Accessibility check)");
+    exit (0);
+  });
 }
 
 /* ---- key map: character -> (virtual key code, Shift/Option) for a keyboard layout ---- */
@@ -258,11 +300,14 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
 
   if (!map)
     return 0;
-  if (!AXIsProcessTrusted ())
+  /* macOS answers this once per process: a permission granted after the agent started still
+   * reads "no" here, while the keystrokes would in fact be delivered. So: type anyway (macOS
+   * drops them if the permission really is missing), and restart afterwards for a fresh answer. */
+  if (!AXIsProcessTrusted () && target != TARGET_TEST)
     {
-      logf_ ("cannot type: Accessibility permission missing for %s", HFP_AGENT_PATH);
-      free (map);
-      return 0;
+      logf_ ("Accessibility reads as off for this process - typing anyway, then restarting the "
+             "helper to re-read it (if it stays off: Privacy & Security > Accessibility > HFP Agent)");
+      schedule_restart ();
     }
   s = CFStringCreateWithCString (NULL, pw, kCFStringEncodingUTF8);
   if (!s)
@@ -326,6 +371,9 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
       post_key (src, KEY_SHIFT, 0);
       for (waited = 0; CGDisplayIsAsleep (CGMainDisplayID ()) && waited < 4000; waited += 100)
         usleep (100000);
+      if (was_asleep)
+        logf_ ("display was dark - woke it (%s after %d ms)",
+               CGDisplayIsAsleep (CGMainDisplayID ()) ? "STILL DARK" : "on", waited);
       usleep (was_asleep ? 1500000 : 800000);
     }
   else
@@ -476,6 +524,7 @@ handle_reply (xpc_object_t reply, unsigned gen)
           return;
         }
       alert_sound ();
+      wake_display ();
       if (++no_match >= MAX_NO_MATCH)
         {
           logf_ ("%d fingers did not match - waiting for the password this time", no_match);
@@ -860,7 +909,7 @@ tick (void)
         send_cancel ();                 /* woke by itself: free the reader */
     }
 
-  if (!autofill_on || !AXIsProcessTrusted ())
+  if (!autofill_on)
     return;
   el = focused_element (&pid);
   if (af_in_flight)
@@ -969,7 +1018,9 @@ main (int argc, char **argv)
 
   ax_opts = CFDictionaryCreate (NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
                                 &kCFTypeDictionaryValueCallBacks);
-  if (!AXIsProcessTrustedWithOptions (ax_opts))
+  if (AXIsProcessTrustedWithOptions (ax_opts))
+    logf_ ("Accessibility: allowed");
+  else
     logf_ ("Accessibility permission needed: System Settings -> Privacy & Security -> "
            "Accessibility -> enable HFP Agent (%s)", HFP_AGENT_PATH);
   CFRelease (ax_opts);

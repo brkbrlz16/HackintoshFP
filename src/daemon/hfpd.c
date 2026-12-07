@@ -232,10 +232,16 @@ static void lm_write(const char *text)
 {
     if (!strcmp(g_lm_last, text ? text : ""))
         return;
-    if (hfp_lw_text_set(text) == 0)
+    if (hfp_lw_text_set(text) == 0) {
         snprintf(g_lm_last, sizeof(g_lm_last), "%s", text ? text : "");
-    else
+        char check[256] = "";
+        int back = hfp_lw_text_get(check, sizeof(check));
+        logf_("lock-screen message: %s%s%s", text ? "\"" : "(none)", text ? text : "", text ? "\"" : "");
+        if (text && (back != 0 || strcmp(check, text)))
+            logf_("lock-screen message: written, but reading it back gives \"%s\"", back == 0 ? check : "(nothing)");
+    } else {
         logf_("could not set the lock-screen message");
+    }
 }
 
 /* Keep the message in step with Touch ID's rules. Main queue, every second. */
