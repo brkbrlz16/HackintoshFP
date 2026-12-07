@@ -61,6 +61,7 @@ typedef struct hfp_engine {
     int        repaired;      /* the last session start re-paired the reader */
     volatile int cancel;
     char       err[200];
+    int        calib_wait_ms;  /* hfp_engine_calibrate: time to lift a finger first (tests: 0) */
     char       dump_dir[200];  /* non-empty: save every captured image there (PGM) for debugging */
     unsigned   dump_seq;
 } hfp_engine;
@@ -90,6 +91,10 @@ int  hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out,
 int  hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int tries,
                        hfp_event_fn ev, hfp_fail_fn fail, void *ctx,
                        int *match, int *score);
+
+/* Recalibrate: forget the saved calibration, wait calib_wait_ms for the finger to be off,
+ * measure the empty reader, then one touch confirms it (and saves it). HFP_E_* */
+int  hfp_engine_calibrate(hfp_engine *e, hfp_event_fn ev, void *ctx);
 
 /* Wait for any touch (no matching): to wake a dark display. HFP_E_* */
 int  hfp_engine_wait_touch(hfp_engine *e, int timeout_s, hfp_event_fn ev, void *ctx);

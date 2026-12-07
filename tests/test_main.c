@@ -1182,6 +1182,20 @@ static void test_engine(void)
     t0 = now_ms();
     { int vr = hfp_engine_verify(&e, c, 2, 3, 3, ev_count, fail_cb, NULL, &match, &score); if (vr != HFP_E_TIMEOUT) fprintf(stderr, "verify -> %d\n", vr); CHECK(vr == HFP_E_TIMEOUT); }
     CHECK(now_ms() - t0 < 6000);
+
+    /* recalibrate: the saved calibration is replaced, and kept only after a confirming touch */
+    g_em.down_on_arm = 1; g_em.down_every_arm = 1;
+    e.press_quiet_ms = 5000;
+    e.calib_wait_ms = 0;
+    CHECK(access(basep, F_OK) == 0);
+    n_events = 0;
+    { int cr0 = hfp_engine_calibrate(&e, ev_count, NULL); if (cr0) fprintf(stderr, "calibrate -> %d (%s)\n", cr0, e.err); CHECK(cr0 == 0); }
+    CHECK(e.open && access(basep, F_OK) == 0 && n_events >= 2);
+    /* nobody touches to confirm: not saved */
+    g_em.down_on_arm = 0; g_em.down_every_arm = 0;
+    e.press_quiet_ms = 500;
+    { int cr = hfp_engine_calibrate(&e, ev_count, NULL); CHECK(cr == HFP_E_TIMEOUT); }
+    CHECK(access(basep, F_OK) != 0);
     hfp_engine_end(&e);
     fp_tmpl_free(&c[0].t); fp_tmpl_free(&c[1].t);
     unsetenv("FP_BASE_PATH");

@@ -113,17 +113,23 @@ It's also shown while fingerprint unlock isn't set up for the user at the
 screen. Whether the text changes while the lock screen is already showing is up
 to macOS; it's always right the next time the lock screen appears.
 
-## Autofill password prompts (optional)
+## Filling macOS password prompts (optional, "autofill")
 
 ```sh
 hfpctl set autofill on              # needs a stored password (hfpctl password set)
 ```
-When Safari or Passwords asks for your login password before filling a saved
-password, a matching finger types it into that prompt and presses Return
-(3 tries; then type the password). Only macOS's own prompt windows are filled:
-a password field in a process under `/System` that's on the allow list
-(`coreautha` built in). Every keystroke first checks the same field still has
-focus. If your prompt isn't filled, the agent log shows a line like
+On a Mac without Touch ID, Safari fills saved passwords without asking, so
+there's nothing to replace there. Where macOS does ask for your login
+password, a matching finger types it in and presses Return (3 tries, then type
+it):
+
+- Safari's autofill menu → **Other Passwords…**
+- opening the **Passwords** app (and Safari → Settings → Passwords)
+
+Only macOS's own prompts are filled: a password field in a process under
+`/System` on the allow list (`coreautha` and `Passwords` built in), never a
+web page. Every keystroke first checks the same field still has focus. If a
+macOS prompt isn't filled, the agent log shows
 `autofill: password field of /System/... (not on the allow list)`; that name
 can be added, one per line, to `/usr/local/hack-touchid/autofill-allow`
 (root-owned, `sudo` to edit). The admin dialog and the lock screen are never
@@ -134,7 +140,7 @@ filled this way; they have their own paths.
 ```sh
 hfpctl settings                              # everything at a glance
 hfpctl set unlock on|off                     # yours: lock screen
-hfpctl set autofill on|off                   # yours: autofill prompts
+hfpctl set autofill on|off                   # yours: macOS password prompts
 hfpctl set lock-message|sudo|admin-dialogs on|off   # whole Mac: asks an administrator's password
 ```
 The Fingerprint & Password pane (HackintoshFPGUI) uses the same switches.
@@ -179,6 +185,19 @@ Right after installing, the service hasn't seen you log in, so the first sudo
 They still work, but only while the service isn't using the reader (it lets go
 20 s after each use). Prefer `hfpctl`; `sudo hfpctl repair` re-checks the
 pairing on demand.
+
+## When something's off
+
+```sh
+hfpctl doctor            # checks everything and says what to fix
+hfpctl calibrate         # measure the empty reader again (finger OFF, then one touch)
+sudo hfpctl debug on     # keep every captured image in /Library/Logs/HackintoshFP/images
+sudo hfpctl debug off
+```
+A bad calibration (taken while a finger was on the reader) makes every finger
+match poorly: recalibrate, and if that alone doesn't help, enroll the finger
+again. Debug images are your fingerprints: they're readable by root only, and
+each is deleted after 24 hours (the switch turns itself off after 24 hours too).
 
 ## Logs and uninstall
 

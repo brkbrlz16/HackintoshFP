@@ -37,6 +37,7 @@ void hfp_engine_init(hfp_engine *e, const hfp_transport *tr, const char *key_pat
     e->learn_min = fp_learn_min_score();
     e->threshold = fp_sigfm_threshold();
     e->press_quiet_ms = 5000;
+    e->calib_wait_ms = 1500;
 }
 
 /* ---------------- key file ---------------- */
@@ -416,6 +417,27 @@ int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int trie
         }
     }
     return HFP_E_NO_MATCH;
+}
+
+int hfp_engine_calibrate(hfp_engine *e, hfp_event_fn ev, void *ctx)
+{
+    hfp_engine_end(e);
+    fp_base_forget();
+    emit(ev, ctx, HFP_EV_CALIBRATING, 0, 0, 0, "keep your finger off the reader");
+    for (int waited = 0; waited < e->calib_wait_ms && !e->cancel; waited += 100)
+        usleep(100 * 1000);
+    if (e->cancel)
+        return HFP_E_CANCELLED;
+    int r = hfp_engine_begin(e);              /* no saved calibration: measures the empty reader */
+    if (r)
+        return r;
+    uint8_t gray[FP_IMG_PX];
+    emit(ev, ctx, HFP_EV_PLACE, 0, 0, 0, "touch the reader once to confirm");
+    r = capture(e, gray, 30000, ev, ctx);     /* a real touch proves it, then it's saved */
+    memset(gray, 0, sizeof(gray));
+    if (r == 0)
+        save_base(e);
+    return r;
 }
 
 int hfp_engine_wait_touch(hfp_engine *e, int timeout_s, hfp_event_fn ev, void *ctx)

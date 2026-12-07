@@ -73,13 +73,17 @@ uid_t hfp_autologin_uid(void)
     return r;
 }
 
-#define LW_DOMAIN CFSTR("/Library/Preferences/com.apple.loginwindow")
+/* The lock-screen / login-window message lives in /Library/Preferences/com.apple.loginwindow.plist:
+ * the "any user, any host" domain of com.apple.loginwindow. (0.13.0-0.13.4 used the path as an
+ * app name, which as root lands in a different file that macOS never reads.) */
+#define LW_APP CFSTR("com.apple.loginwindow")
+#define LW_KEY CFSTR("LoginwindowText")
 
 int hfp_lw_text_get(char *out, size_t cap)
 {
     int r = -1;
-    CFPreferencesAppSynchronize(LW_DOMAIN);
-    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("LoginwindowText"), LW_DOMAIN);
+    CFPreferencesSynchronize(LW_APP, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+    CFPropertyListRef v = CFPreferencesCopyValue(LW_KEY, LW_APP, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
     if (!v)
         return -1;
     if (CFGetTypeID(v) == CFStringGetTypeID() &&
@@ -97,8 +101,8 @@ int hfp_lw_text_set(const char *text)
         if (!s)
             return -1;
     }
-    CFPreferencesSetAppValue(CFSTR("LoginwindowText"), s, LW_DOMAIN);
-    int ok = CFPreferencesAppSynchronize(LW_DOMAIN);
+    CFPreferencesSetValue(LW_KEY, s, LW_APP, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+    int ok = CFPreferencesSynchronize(LW_APP, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
     if (s)
         CFRelease(s);
     return ok ? 0 : -1;

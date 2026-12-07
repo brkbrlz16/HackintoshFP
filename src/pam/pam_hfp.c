@@ -34,6 +34,7 @@
 #include <security/pam_appl.h>
 #include <security/pam_modules.h>
 #include <xpc/xpc.h>
+#include <libproc.h>
 #include <dispatch/dispatch.h>
 
 #include "hfp-protocol.h"
@@ -191,6 +192,29 @@ static void on_event(xpc_object_t ev)
         tty_say("(Not feeling a finger - if one is resting on the reader, lift it off)");
 }
 
+/* The terminal app sudo was started from (for the GUI's panel): walk up the parent processes
+ * to the first one inside an .app bundle. Empty when there is none (ssh, a script, ...). */
+static void terminal_app(char *out, size_t cap)
+{
+    pid_t pid = getppid();
+    out[0] = 0;
+    for (int depth = 0; depth < 12 && pid > 1; depth++) {
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if (proc_pidpath(pid, path, sizeof(path)) > 0) {
+            char *a = strstr(path, ".app/");
+            if (a) {
+                a[4] = 0;
+                snprintf(out, cap, "%s", path);
+                return;
+            }
+        }
+        struct proc_bsdinfo bi;
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != (int)sizeof(bi))
+            return;
+        pid = (pid_t)bi.pbi_ppid;
+    }
+}
+
 static int run(pam_handle_t *pamh, const Options *o, const char *user)
 {
     Session *s = calloc(1, sizeof(*s));
@@ -230,6 +254,12 @@ static int run(pam_handle_t *pamh, const Options *o, const char *user)
     xpc_dictionary_set_string(msg, HFP_KEY_USER, user);
     xpc_dictionary_set_int64(msg, HFP_KEY_TIMEOUT, o->timeout);
     xpc_dictionary_set_int64(msg, HFP_KEY_TRIES, o->tries);
+    {
+        char app[1024];
+        terminal_app(app, sizeof(app));
+        xpc_dictionary_set_bool(msg, HFP_KEY_PROMPT, true);     /* the panel, if the GUI runs */
+        xpc_dictionary_set_string(msg, HFP_KEY_CLIENT, app);
+    }
     /* Only speak once we know there is something to touch: a quick list first. */
     xpc_object_t lm = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_string(lm, HFP_KEY_OP, HFP_OP_LIST);
@@ -286,6 +316,12 @@ static int run(pam_handle_t *pamh, const Options *o, const char *user)
             if (pw) { memset(pw, 0, strlen(pw)); free(pw); }
         } else if (err && !strcmp(err, HFP_ERR_TIMEOUT)) {
             say(pamh, "No finger detected - type your password");
+        } else if (err && !strcmp(err, HFP_ERR_USER_CANCELLED)) {
+            /* Cancel in the panel: stop sudo here (PAM_ABORT ends the whole authentication) */
+            say(pamh, "Cancelled.");
+            result = PAM_ABORT;
+        } else if (err && !strcmp(err, HFP_ERR_CANCELLED) && !s->interrupted) {
+            say(pamh, "Type your password");          /* "Use Password..." in the panel */
         }
     }
     if (reply) xpc_release(reply);
@@ -294,7 +330,7 @@ static int run(pam_handle_t *pamh, const Options *o, const char *user)
     dispatch_sync(s->queue, ^{ });
     dispatch_release(sigsrc);
     sigaction(SIGINT, &old_int, NULL);
-    if (s->interrupted && result != PAM_SUCCESS)
+    if (s->interrupted && result != PAM_SUCCESS && result != PAM_ABORT)
         result = PAM_IGNORE;
 
     xpc_connection_cancel(s->conn);

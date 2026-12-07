@@ -30,6 +30,7 @@
 #include <pwd.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <libproc.h>
 
 #include <ApplicationServices/ApplicationServices.h>
@@ -745,7 +746,9 @@ field_still_focused (AXUIElementRef field, pid_t pid)
 static int
 allowed_prompt_process (const char *name)
 {
-  static const char *builtin[] = { "coreautha", NULL };
+  /* coreautha: macOS's password prompts (Safari's "Other Passwords...", Passwords, Settings);
+   * Passwords: the Passwords app's own "locked" screen */
+  static const char *builtin[] = { "coreautha", "Passwords", NULL };
   static const char *never[] = { "SecurityAgent", "loginwindow", NULL };
   char line[128];
   FILE *f;
@@ -897,6 +900,13 @@ tick (void)
 
   if (++n % 40 == 1)
     refresh_settings ();                /* every ~16 s: the pane may have flipped the switch */
+  /* Accessibility off: macOS answers that once per process, so start afresh every minute to
+   * notice when it's switched on (not while a request is running) */
+  if (n % 150 == 0 && !AXIsProcessTrusted () && !in_flight && !af_in_flight && !wake_in_flight)
+    {
+      logf_ ("Accessibility still reads as off - restarting to check again");
+      exit (0);
+    }
   if (locked)
     return;
 
@@ -954,6 +964,7 @@ say_hello (void)
   xpc_object_t hello = xpc_dictionary_create (NULL, NULL, 0);
 
   xpc_dictionary_set_string (hello, HFP_KEY_OP, HFP_OP_AGENT_HELLO);
+  xpc_dictionary_set_bool (hello, HFP_KEY_ACCESSIBILITY, AXIsProcessTrusted () ? true : false);
   xpc_connection_send_message_with_reply (conn, hello, q, ^(xpc_object_t reply) {
     if (xpc_get_type (reply) != XPC_TYPE_DICTIONARY)
       logf_ ("hfpd not reachable yet");
@@ -971,7 +982,7 @@ main (int argc, char **argv)
   struct passwd *me = getpwuid (getuid ());
   const char *home = me && me->pw_dir ? me->pw_dir : getenv ("HOME");
   const void *keys[] = { kAXTrustedCheckOptionPrompt };
-  const void *vals[] = { kCFBooleanTrue };
+  const void *vals[] = { kCFBooleanTrue };   /* may become false: see the daily limit */
   CFDictionaryRef ax_opts;
   CFNotificationCenterRef dc;
 
@@ -1016,6 +1027,21 @@ main (int argc, char **argv)
     }
   logf_ ("hfp-agent %s started (uid %u)", HFP_VERSION, (unsigned) getuid ());
 
+  /* macOS's "allow HFP Agent?" prompt: at most once a day (the agent restarts itself while the
+   * permission is off, see below) */
+  {
+    char mark[1024];
+    struct stat st;
+    snprintf (mark, sizeof mark, "%s/Library/Caches/org.hackintoshfp.agent.prompted", home ? home : "/tmp");
+    if (stat (mark, &st) == 0 && time (NULL) - st.st_mtime < 86400)
+      vals[0] = kCFBooleanFalse;
+    else
+      {
+        FILE *f = fopen (mark, "w");
+        if (f)
+          fclose (f);
+      }
+  }
   ax_opts = CFDictionaryCreate (NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
                                 &kCFTypeDictionaryValueCallBacks);
   if (AXIsProcessTrustedWithOptions (ax_opts))

@@ -113,7 +113,7 @@ $(BUILD)/fpmatch: $(MATCH_OBJ) $(BUILD)/sigfm.o
 	$(SIGN) $@
 
 # Daemon, client, PAM module, PAM load checker (macOS)
-daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck $(BUILD)/hfp-agent $(BUILD)/HackintoshFP.so $(BUILD)/hfp-authcheck
+daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck $(BUILD)/hfp-agent $(BUILD)/HackintoshFP.so $(BUILD)/hfp-authcheck $(BUILD)/hfp-lwtest
 
 $(BUILD)/hfpd: $(DAEMON_OBJ) $(BUILD)/sigfm.o
 	$(CXX) -o $@ $(DAEMON_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS) -lpam
@@ -142,6 +142,11 @@ $(BUILD)/HackintoshFP.so: src/authplugin/hfp-authplugin.c $(HEADERS) | $(BUILD)
 
 $(BUILD)/hfp-authcheck: src/tools/hfp-authcheck.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/tools/hfp-authcheck.c -framework Security
+	$(SIGN) $@
+
+# CI only (not packaged): the lock-screen message read/write, as hfpd does it
+$(BUILD)/hfp-lwtest: src/tools/hfp-lwtest.c src/daemon/hfpd_sys.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/tools/hfp-lwtest.c src/daemon/hfpd_sys.c $(FRAMEWORKS) -lpam
 	$(SIGN) $@
 
 pkg: daemon

@@ -77,7 +77,8 @@ static volatile time_t  g_sleep_at;
 /* "going to sleep" expires on its own (by the wall clock), in case a wake event is missed */
 #define SLEEPING() (g_sleeping && time(NULL) - g_sleep_at < 60)
 
-enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE, OP_AUTOFILL, OP_WAKE };
+enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE, OP_AUTOFILL, OP_WAKE,
+       OP_CALIBRATE };
 
 #define AUTH_TIMEOUT   20      /* admin dialogs: then the normal password dialog */
 #define AUTH_TRIES     3       /* wrong fingers allowed there */
@@ -245,8 +246,6 @@ static void lm_write(const char *text)
         return;
     snprintf(last_text, sizeof(last_text), "%s", text ? text : "");
     last_at = time(NULL);
-    if (strcmp(cur, g_lm_last) && g_lm_last[0] != 1)
-        logf_("lock-screen message: changed elsewhere to \"%s\" - setting it again", cur);
     if (hfp_lw_text_set(text) == 0) {
         snprintf(g_lm_last, sizeof(g_lm_last), "%s", text ? text : "");
         char check[256] = "";
@@ -264,9 +263,22 @@ static void lm_update(void)
 {
     if (!hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0))
         return;
-    /* At the login window (after a restart) macOS already says the password is needed:
-     * show the person's own message there, not ours. */
-    const char *want = lm_original();
+    /* Someone (System Settings > Lock Screen) set their own text since our last write: that's
+     * the person's message now - keep it, to show when ours doesn't apply and to put back when
+     * our switch goes off. (Our own writes are recognised by g_lm_last.) */
+    char cur[256] = "";
+    if (hfp_lw_text_get(cur, sizeof(cur)) == 0 && cur[0] && !lm_ours(cur) && strcmp(cur, g_lm_last)) {
+        const char *orig = lm_original();
+        if (!orig || strcmp(orig, cur)) {
+            char rec[300];
+            snprintf(rec, sizeof(rec), "1%s", cur);
+            hfp_settings_set(HFP_SETTINGS_FILE, "lock-message-saved", rec);
+            logf_("lock-screen message: kept your own message \"%s\" for when ours doesn't apply", cur);
+        }
+        snprintf(g_lm_last, sizeof(g_lm_last), "%s", cur);
+    }
+
+    const char *want = LM_PASSWORD;           /* login window: after a restart */
     uid_t u = g_console.uid;
     if (u != HFP_NO_CONSOLE_USER) {
         struct passwd *pw = getpwuid(u);
@@ -278,10 +290,8 @@ static void lm_update(void)
             want = lm_original();          /* can't unlock by fingerprint at all */
         else if (st == HFP_POL_OK)
             want = time(NULL) < g_lm_miss_until ? LM_MISS : LM_NORMAL;
-        else if (st == HFP_POL_RESTART)
-            want = lm_original();          /* macOS says this itself */
         else
-            want = LM_PASSWORD;            /* 48 hours / too many attempts */
+            want = LM_PASSWORD;            /* restart / 48 hours / too many attempts */
     }
     lm_write(want);
 }
@@ -640,7 +650,19 @@ static void run_op(op *o)
         if (o->kind != OP_WAKE) ev_cb(o, &ev);
         logf_("calibrating the reader (no saved calibration) - finger off, please");
     }
-    if (o->kind == OP_WAKE) {
+    if (o->kind == OP_CALIBRATE) {
+        g_engine.press_quiet_ms = 5000;
+        r = hfp_engine_calibrate(&g_engine, ev_cb, o);
+        if (r == 0) {
+            reply_send(o->conn, reply_new(o->req));
+            logf_("calibrate: new calibration measured and confirmed");
+        } else {
+            reply_error(o->conn, o->req, engine_err_code(r), "%s",
+                        r == HFP_E_TIMEOUT ? "no touch to confirm - the new calibration wasn't saved"
+                                           : (g_engine.err[0] ? g_engine.err : "calibration failed"));
+            logf_("calibrate: not completed (%d)", r);
+        }
+    } else if (o->kind == OP_WAKE) {
         g_engine.press_quiet_ms = 30000;
         r = hfp_engine_wait_touch(&g_engine, o->timeout, NULL, NULL);
         if (r == 0) {
@@ -740,9 +762,9 @@ static void run_op(op *o)
                 logf_("%s: too many attempts for %s - password required",
                       o->kind == OP_UNLOCK ? "unlock" : o->kind == OP_AUTOFILL ? "autofill" : "verify",
                       o->user);
-            } else if (r == HFP_E_CANCELLED && o->kind == OP_AUTHORIZE && o->user_cancel) {
+            } else if (r == HFP_E_CANCELLED && o->user_cancel) {
                 reply_error(o->conn, o->req, HFP_ERR_USER_CANCELLED, "cancelled");
-                logf_("authorize: cancelled by the person");
+                logf_("%s: cancelled by the person", o->kind == OP_VERIFY ? "sudo" : "authorize");
             } else {
                 reply_error(o->conn, o->req, engine_err_code(r), "%s",
                             g_engine.err[0] ? g_engine.err : "no finger read");
@@ -827,6 +849,29 @@ static int clamp(int64_t v, int lo, int hi, int def)
     return v < lo ? lo : v > hi ? hi : (int)v;
 }
 
+/* Ask the GUI's panel (if the person at the screen runs it) to show request "gen".
+ * kind: "admin" or "sudo". Returns 1 when the panel takes it. Main queue. */
+static int panel_show(op *o, unsigned gen, uid_t for_uid, const char *kind, const char *app,
+                      const char *right, const char *client)
+{
+    hfp_console cs = hfp_console_get();
+    if (!g_prompt_conn || cs.locked || xpc_connection_get_euid(g_prompt_conn) != cs.uid ||
+        (for_uid != (uid_t)-1 && for_uid != cs.uid))
+        return 0;
+    o->prompt_conn = xpc_retain(g_prompt_conn);
+    xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_PROMPT_SHOW);
+    xpc_dictionary_set_int64(m, HFP_KEY_GEN, gen);
+    xpc_dictionary_set_string(m, HFP_KEY_KIND, kind);
+    xpc_dictionary_set_string(m, HFP_KEY_APP, app && *app ? app : "An app");
+    xpc_dictionary_set_string(m, HFP_KEY_RIGHT, right ? right : "");
+    xpc_dictionary_set_string(m, HFP_KEY_CLIENT, client ? client : "");
+    xpc_dictionary_set_int64(m, HFP_KEY_TIMEOUT, o->timeout);
+    xpc_connection_send_message(o->prompt_conn, m);
+    xpc_release(m);
+    return 1;
+}
+
 static void do_sensor_op(xpc_connection_t c, xpc_object_t req, int kind)
 {
     if (g_busy || SLEEPING()) {
@@ -854,6 +899,19 @@ static void do_sensor_op(xpc_connection_t c, xpc_object_t req, int kind)
         if (st != HFP_POL_OK) {
             reply_pw_required(c, req, st);
             free(o); return;
+        }
+        /* sudo (pam_hfp, running as root) for the person at the screen: show the panel too */
+        if (xpc_dictionary_get_bool(req, HFP_KEY_PROMPT) && xpc_connection_get_euid(c) == 0) {
+            const char *client = xpc_dictionary_get_string(req, HFP_KEY_CLIENT);
+            char app[128] = "Terminal";
+            if (client && *client) {
+                const char *b = strrchr(client, '/');
+                snprintf(app, sizeof(app), "%s", b ? b + 1 : client);
+                size_t l = strlen(app);
+                if (l > 4 && !strcmp(app + l - 4, ".app")) app[l - 4] = 0;
+            }
+            if (panel_show(o, g_op_gen + 1, o->uid, HFP_KIND_SUDO, app, "", client))
+                logf_("sudo: panel shown for %s (%s)", o->user, app);
         }
     }
     if (kind == OP_ENROLL) {
@@ -1009,6 +1067,18 @@ static void do_password_clear(xpc_connection_t c, xpc_object_t req)
     reply_send(c, reply_new(req));
 }
 
+/* The lock-screen helpers that said hello (one per logged-in user), and whether macOS lets
+ * them type (Accessibility). Main queue. */
+typedef struct { uid_t uid; xpc_connection_t conn; int ax; } agent_rec;
+static agent_rec g_agents[8];
+
+static agent_rec *agent_for(uid_t uid)
+{
+    for (size_t i = 0; i < sizeof(g_agents) / sizeof(g_agents[0]); i++)
+        if (g_agents[i].conn && g_agents[i].uid == uid) return &g_agents[i];
+    return NULL;
+}
+
 static void do_agent_hello(xpc_connection_t c, xpc_object_t req)
 {
     char why[300] = "";
@@ -1018,7 +1088,18 @@ static void do_agent_hello(xpc_connection_t c, xpc_object_t req)
         reply_error(c, req, HFP_ERR_PERMISSION, "%s", why);
         return;
     }
-    logf_("agent verified: pid %d, uid %u", (int)pid, (unsigned)euid);
+    int ax = xpc_dictionary_get_bool(req, HFP_KEY_ACCESSIBILITY);
+    logf_("agent verified: pid %d, uid %u, Accessibility %s", (int)pid, (unsigned)euid,
+          ax ? "allowed" : "NOT allowed");
+    agent_rec *a = agent_for(euid);
+    for (size_t i = 0; !a && i < sizeof(g_agents) / sizeof(g_agents[0]); i++)
+        if (!g_agents[i].conn) a = &g_agents[i];
+    if (a) {
+        if (a->conn && a->conn != c) xpc_release(a->conn);
+        if (a->conn != c) a->conn = xpc_retain(c);
+        a->uid = euid;
+        a->ax = ax;
+    }
     reply_send(c, reply_new(req));
 }
 
@@ -1070,7 +1151,7 @@ static void on_prompt_button(void *ctx)
     dispatch_async(q_main, ^{
         if (g_busy && g_busy->gen == gen) {
             g_engine.cancel = 1;
-            logf_("authorize: 'Use Password' chosen");
+            logf_("%s: 'Use Password' chosen", g_busy->kind == OP_VERIFY ? "sudo" : "authorize");
         }
     });
 }
@@ -1148,18 +1229,7 @@ static void do_authorize(xpc_connection_t c, xpc_object_t req)
     unsigned gen = g_op_gen + 1;               /* start_op gives the op this number */
     /* the GUI's panel, when the person at the screen runs it (fast user switching: the last
      * session to say hello owns g_prompt_conn, so check it's this console's) */
-    if (g_prompt_conn && xpc_connection_get_euid(g_prompt_conn) == hfp_console_get().uid) {
-        o->prompt_conn = xpc_retain(g_prompt_conn);
-        xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
-        xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_PROMPT_SHOW);
-        xpc_dictionary_set_int64(m, HFP_KEY_GEN, gen);
-        xpc_dictionary_set_string(m, HFP_KEY_APP, app[0] ? app : "An app");
-        xpc_dictionary_set_string(m, HFP_KEY_RIGHT, right ? right : "");
-        xpc_dictionary_set_string(m, HFP_KEY_CLIENT, client ? client : "");
-        xpc_dictionary_set_int64(m, HFP_KEY_TIMEOUT, o->timeout);
-        xpc_connection_send_message(o->prompt_conn, m);
-        xpc_release(m);
-    } else {
+    if (!panel_show(o, gen, (uid_t)-1, HFP_KIND_ADMIN, app, right, client)) {
         o->prompt = hfp_prompt_show("Fingerprint", msg, "Use Password", o->timeout,
                                     on_prompt_button, (void *)(uintptr_t)gen);
     }
@@ -1194,6 +1264,11 @@ static void do_settings_get(xpc_connection_t c, xpc_object_t req)
     xpc_dictionary_set_bool(r, HFP_KEY_DEVICE, g_device_ok == 1);
     xpc_dictionary_set_bool(r, HFP_KEY_PAIRED, g_paired == 1);
     xpc_dictionary_set_string(r, HFP_KEY_VERSION, HFP_VERSION);
+    agent_rec *a = agent_for(uid);
+    xpc_dictionary_set_bool(r, HFP_KEY_AGENT_RUNNING, a != NULL);
+    xpc_dictionary_set_bool(r, HFP_KEY_ACCESSIBILITY, a && a->ax);
+    xpc_dictionary_set_bool(r, HFP_KEY_PANEL_RUNNING, g_prompt_conn &&
+                            xpc_connection_get_euid(g_prompt_conn) == uid);
     reply_send(c, r);
 }
 
@@ -1371,7 +1446,8 @@ static void do_prompt_answer(xpc_connection_t c, xpc_object_t req)
 {
     unsigned gen = (unsigned)xpc_dictionary_get_int64(req, HFP_KEY_GEN);
     const char *a = xpc_dictionary_get_string(req, HFP_KEY_ANSWER);
-    if (c == g_prompt_conn && g_busy && g_busy->kind == OP_AUTHORIZE && g_busy->gen == gen && a) {
+    if (c == g_prompt_conn && g_busy && g_busy->prompt_conn && g_busy->gen == gen && a &&
+        (g_busy->kind == OP_AUTHORIZE || g_busy->kind == OP_VERIFY)) {
         if (!strcmp(a, HFP_ANSWER_CANCEL)) {
             g_busy->user_cancel = 1;            /* the whole request, like Cancel in macOS's dialog */
             g_engine.cancel = 1;
@@ -1383,6 +1459,244 @@ static void do_prompt_answer(xpc_connection_t c, xpc_object_t req)
     reply_send(c, reply_new(req));
 }
 
+/* ------------------------------------------- calibrate, doctor, debug images */
+
+#define DEBUG_FLAG   HFP_HOME "/debug-images"
+#define DEBUG_DIR    HFP_LOG_DIR "/images"
+#define DEBUG_MAX_S  (24 * 3600)
+#define PAM_MODULE   "/Library/Security/HackintoshFP/pam_hfp.so"
+#define AUTH_PLUGIN  "/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle"
+
+/* The person at the screen, or root: measure the empty reader again. */
+static void do_calibrate(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t euid = xpc_connection_get_euid(c);
+    if (euid != 0 && euid != hfp_console_get().uid) {
+        reply_error(c, req, HFP_ERR_PERMISSION, "only the person at the screen (or root) can recalibrate");
+        return;
+    }
+    if (g_busy || SLEEPING()) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
+    op *o = calloc(1, sizeof(*o));
+    if (!o) { reply_error(c, req, HFP_ERR_FAILED, "out of memory"); return; }
+    o->kind = OP_CALIBRATE;
+    o->uid = euid;
+    o->timeout = 30;
+    o->conn = xpc_retain(c);
+    o->req = xpc_retain(req);
+    logf_("calibrate: requested by uid %u", (unsigned)euid);
+    start_op(o);
+}
+
+/* Images older than a day go, and so does the switch itself (main queue, once a minute). */
+static void debug_cleanup(void)
+{
+    struct stat st;
+    time_t now = time(NULL);
+    if (stat(DEBUG_FLAG, &st) == 0 && now - st.st_mtime > DEBUG_MAX_S) {
+        unlink(DEBUG_FLAG);
+        logf_("debug images: switched off after 24 hours");
+    }
+    DIR *d = opendir(DEBUG_DIR);
+    struct dirent *e;
+    int gone = 0;
+    if (!d)
+        return;
+    while ((e = readdir(d))) {
+        char p[600];
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof(p), "%s/%s", DEBUG_DIR, e->d_name);
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && now - st.st_mtime > DEBUG_MAX_S && unlink(p) == 0)
+            gone++;
+    }
+    closedir(d);
+    if (gone)
+        logf_("debug images: deleted %d older than 24 hours", gone);
+}
+
+static int debug_image_count(void)
+{
+    DIR *d = opendir(DEBUG_DIR);
+    struct dirent *e;
+    int n = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) n += e->d_name[0] != '.';
+    closedir(d);
+    return n;
+}
+
+/* Root only: sudo hfpctl debug on|off (status for anyone). */
+static void do_debug(xpc_connection_t c, xpc_object_t req)
+{
+    if (xpc_dictionary_get_value(req, HFP_KEY_VALUE)) {
+        if (xpc_connection_get_euid(c) != 0) {
+            reply_error(c, req, HFP_ERR_PERMISSION, "run it with sudo");
+            return;
+        }
+        if (xpc_dictionary_get_bool(req, HFP_KEY_VALUE)) {
+            int fd = open(DEBUG_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) { reply_error(c, req, HFP_ERR_STORAGE, "could not switch it on"); return; }
+            close(fd);
+            logf_("debug images: on (for 24 hours)");
+        } else {
+            unlink(DEBUG_FLAG);
+            logf_("debug images: off");
+        }
+    }
+    xpc_object_t r = reply_new(req);
+    xpc_dictionary_set_bool(r, HFP_KEY_DEBUG, access(DEBUG_FLAG, F_OK) == 0);
+    xpc_dictionary_set_int64(r, HFP_KEY_IMAGES, debug_image_count());
+    xpc_dictionary_set_string(r, HFP_KEY_PATH, DEBUG_DIR);
+    reply_send(c, r);
+}
+
+static void check_add(xpc_object_t arr, const char *name, const char *state, const char *fix,
+                      const char *fmt, ...) __attribute__((format(printf, 5, 6)));
+static void check_add(xpc_object_t arr, const char *name, const char *state, const char *fix,
+                      const char *fmt, ...)
+{
+    char detail[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(detail, sizeof(detail), fmt, ap);
+    va_end(ap);
+    xpc_object_t d = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(d, HFP_KEY_NAME, name);
+    xpc_dictionary_set_string(d, HFP_KEY_STATE, state);
+    xpc_dictionary_set_string(d, HFP_KEY_MESSAGE, detail);
+    if (fix) xpc_dictionary_set_string(d, HFP_KEY_FIX, fix);
+    xpc_array_append_value(arr, d);
+    xpc_release(d);
+}
+
+/* Is every pam_hfp line in sudo_local pointing at a module that exists? 1 on, 0 off, -1 broken */
+static int sudo_local_state(char *bad, size_t cap)
+{
+    FILE *f = fopen("/etc/pam.d/sudo_local", "r");
+    char line[512];
+    int on = 0;
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line + strspn(line, " \t");
+        if (*p == '#' || !strstr(p, "pam_hfp")) continue;
+        on = 1;
+        char *tok = strtok(p, " \t\n");
+        while (tok && tok[0] != '/') tok = strtok(NULL, " \t\n");
+        if (tok && access(tok, R_OK) != 0) {
+            snprintf(bad, cap, "%s", tok);
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+    return on;
+}
+
+static void do_doctor(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t uid; char name[64];
+    if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
+        return;
+    xpc_object_t arr = xpc_array_create(NULL, 0);
+    hfp_console cs = hfp_console_get();
+
+    check_add(arr, "service", "ok", NULL, "hfpd %s is running", HFP_VERSION);
+
+    if (g_device_ok == 1 && g_paired == 1)
+        check_add(arr, "reader", "ok", NULL, "found and paired to this Mac");
+    else if (g_device_ok == 0)
+        check_add(arr, "reader", "fail", "check the reader shows in System Information > USB (27c6:5125)",
+                  "not found");
+    else
+        check_add(arr, "reader", "warn", "sudo hfpctl repair", "found, pairing not confirmed yet");
+
+    if (access(fp_base_path(), F_OK) == 0)
+        check_add(arr, "calibration", "ok", NULL, "saved");
+    else
+        check_add(arr, "calibration", "warn", "hfpctl calibrate (finger off the reader)",
+                  "none saved yet - it's measured the next time the reader is used");
+
+    hfp_finger f[HFP_FINGERS_MAX];
+    int nf = hfp_store_list(uid, f, HFP_FINGERS_MAX);
+    if (nf > 0) check_add(arr, "fingers", "ok", NULL, "%d enrolled for %s", nf, name);
+    else check_add(arr, "fingers", "fail", "add one in Fingerprint & Password, or: hfpctl enroll",
+                   "none enrolled for %s", name);
+
+    int st = policy_state(uid);
+    if (st == HFP_POL_OK) check_add(arr, "fingerprint", "ok", NULL, "on");
+    else check_add(arr, "fingerprint", "warn", "hfpctl password", "off until you use your password (%s)",
+                   hfp_policy_reason(st));
+
+    int stored = hfp_secret_exists(name), valid = 0;
+    if (stored) {
+        char *pw = hfp_secret_load(name, NULL);
+        valid = pw && hfp_check_password(name, pw);
+        hfp_secret_free(pw);
+    }
+    if (!stored) check_add(arr, "stored password", "warn", "hfpctl password set",
+                           "none - the lock screen, admin requests and password prompts need it");
+    else if (!valid) check_add(arr, "stored password", "fail", "hfpctl password set",
+                               "out of date (your login password changed)");
+    else check_add(arr, "stored password", "ok", NULL, "stored and valid");
+
+    agent_rec *a = agent_for(uid);
+    if (!a) check_add(arr, "lock-screen helper", cs.uid == uid ? "fail" : "info",
+                      "launchctl kickstart -k gui/$(id -u)/org.hackintoshfp.agent",
+                      "not running for %s", name);
+    else if (!a->ax) check_add(arr, "lock-screen helper", "fail",
+                               "Privacy & Security > Accessibility: turn on HFP Agent",
+                               "running, but Accessibility is off - it can't type");
+    else check_add(arr, "lock-screen helper", "ok", NULL, "running, Accessibility allowed");
+
+    if (g_prompt_conn && xpc_connection_get_euid(g_prompt_conn) == uid)
+        check_add(arr, "panel (GUI)", "ok", NULL, "connected");
+    else
+        check_add(arr, "panel (GUI)", "info", NULL,
+                  "not connected - admin requests and sudo use the small built-in notice");
+
+    check_add(arr, "unlock", "info", NULL, "%s", user_setting(uid, HFP_SET_UNLOCK, 1) ? "on" : "off");
+    check_add(arr, "macOS password prompts", "info", NULL, "%s",
+              user_setting(uid, HFP_SET_AUTOFILL, 0) ? "on" : "off");
+
+    char bad[300] = "";
+    int ss = sudo_local_state(bad, sizeof(bad));
+    if (ss < 0)
+        check_add(arr, "sudo", "fail", "sudo hfp-sudo disable && sudo hfp-sudo enable",
+                  "sudo_local points at a missing module %s - sudo may stop working", bad);
+    else if (ss == 1 && access(PAM_MODULE, R_OK) != 0)
+        check_add(arr, "sudo", "warn", "reinstall the package", "on, but %s is missing", PAM_MODULE);
+    else
+        check_add(arr, "sudo", ss ? "ok" : "info", NULL, "%s", ss ? "on" : "off");
+
+    int adm = admin_enabled();
+    if (adm && access(AUTH_PLUGIN, R_OK) != 0)
+        check_add(arr, "admin requests", "fail", "sudo hfp-admin disable", "on, but the plugin is missing");
+    else
+        check_add(arr, "admin requests", adm ? "ok" : "info", NULL, "%s", adm ? "on" : "off");
+
+    char cur[256] = "";
+    int have = hfp_lw_text_get(cur, sizeof(cur)) == 0;
+    if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0)) {
+        if (have && lm_ours(cur))
+            check_add(arr, "lock-screen message", "ok", NULL, "on: \"%s\"", cur);
+        else
+            check_add(arr, "lock-screen message", "info", NULL, "on, showing %s%s%s (fingerprint unlock isn't ready for the person at the screen, or a moment ago)",
+                      have ? "\"" : "nothing", have ? cur : "", have ? "\"" : "");
+    } else {
+        check_add(arr, "lock-screen message", "info", NULL, "off%s%s%s", have ? " (yours: \"" : "",
+                  have ? cur : "", have ? "\")" : "");
+    }
+
+    if (access(DEBUG_FLAG, F_OK) == 0 || debug_image_count())
+        check_add(arr, "debug images", "warn", "sudo hfpctl debug off",
+                  "%s, %d image(s) in %s (deleted after 24 hours)",
+                  access(DEBUG_FLAG, F_OK) == 0 ? "on" : "off", debug_image_count(), DEBUG_DIR);
+
+    xpc_object_t r = reply_new(req);
+    xpc_dictionary_set_value(r, HFP_KEY_CHECKS, arr);
+    xpc_release(arr);
+    reply_send(c, r);
+}
+
 static void handle(xpc_connection_t c, xpc_object_t req);
 
 /* A wake wait only exists while nothing else wants the reader: a real request stops it and is
@@ -1390,7 +1704,8 @@ static void handle(xpc_connection_t c, xpc_object_t req);
 static int preempt_wake(xpc_connection_t c, xpc_object_t req, const char *opn, int depth)
 {
     static const char *sensor_ops[] = { HFP_OP_ENROLL, HFP_OP_VERIFY, HFP_OP_IDENTIFY, HFP_OP_REPAIR,
-                                        HFP_OP_UNLOCK, HFP_OP_AUTHORIZE, HFP_OP_AUTOFILL, NULL };
+                                        HFP_OP_UNLOCK, HFP_OP_AUTHORIZE, HFP_OP_AUTOFILL,
+                                        HFP_OP_CALIBRATE, NULL };
     if (!g_busy || g_busy->kind != OP_WAKE)
         return 0;
     int wants = 0;
@@ -1435,11 +1750,19 @@ static void handle(xpc_connection_t c, xpc_object_t req)
     else if (!strcmp(opn, HFP_OP_WAKE))     do_wake(c, req);
     else if (!strcmp(opn, HFP_OP_PROMPT_HELLO))  do_prompt_hello(c, req);
     else if (!strcmp(opn, HFP_OP_PROMPT_ANSWER)) do_prompt_answer(c, req);
+    else if (!strcmp(opn, HFP_OP_CALIBRATE)) do_calibrate(c, req);
+    else if (!strcmp(opn, HFP_OP_DOCTOR))    do_doctor(c, req);
+    else if (!strcmp(opn, HFP_OP_DEBUG))     do_debug(c, req);
     else reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown op '%s'", opn);
 }
 
 static void peer_gone(xpc_connection_t c)
 {
+    for (size_t i = 0; i < sizeof(g_agents) / sizeof(g_agents[0]); i++)
+        if (g_agents[i].conn == c) {
+            xpc_release(g_agents[i].conn);
+            memset(&g_agents[i], 0, sizeof(g_agents[i]));
+        }
     if (c == g_prompt_conn) {
         xpc_release(g_prompt_conn);
         g_prompt_conn = NULL;
@@ -1455,6 +1778,9 @@ static void console_poll(void)
 {
     hfp_console now = hfp_console_get();
     hfp_console was = g_console;
+    static unsigned ticks;
+    if (++ticks % 60 == 1)
+        debug_cleanup();
     lm_update();
     if (now.uid == was.uid && now.locked == was.locked)
         return;

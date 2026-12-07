@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.13.4"
+#define HFP_VERSION        "0.13.5"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -118,6 +118,20 @@
 #define HFP_ANSWER_USE_PASSWORD "use-password"  /* macOS's password dialog instead */
 #define HFP_ANSWER_CANCEL       "cancel"        /* cancel the whole request */
 #define HFP_KEY_FINGER_COUNT "finger-count"
+#define HFP_KEY_ACCESSIBILITY "accessibility"  /* agent-hello / settings-get: the helper may type */
+#define HFP_KEY_AGENT_RUNNING "agent-running"    /* settings-get: this user's helper said hello */
+#define HFP_KEY_PANEL_RUNNING "panel-running"    /* settings-get: the GUI's panel app is connected */
+#define HFP_KEY_CHECKS    "checks"       /* doctor */
+#define HFP_KEY_NAME      "name"         /* doctor: what was checked */
+#define HFP_KEY_STATE     "state"        /* doctor: "ok", "info", "warn", "fail" */
+#define HFP_KEY_FIX       "fix"          /* doctor: what to do */
+#define HFP_KEY_DEBUG     "debug"        /* debug: images being kept */
+#define HFP_KEY_IMAGES    "images"       /* debug: how many */
+#define HFP_KEY_PATH      "path"         /* debug: where */
+#define HFP_KEY_PROMPT    "prompt"       /* verify (pam_hfp): also show the GUI's panel */
+#define HFP_KEY_KIND      "kind"         /* prompt-show: HFP_KIND_* */
+#define HFP_KIND_ADMIN    "admin"        /* an administrator request (authorization plugin) */
+#define HFP_KIND_SUDO     "sudo"         /* sudo in a terminal; "app" = the terminal app */
 
 /* operations */
 #define HFP_OP_STATUS    "status"     /* anyone */
@@ -143,6 +157,11 @@
 #define HFP_OP_WAKE      "wake"       /* the agent only: wait for any touch (dark display) */
 #define HFP_OP_PROMPT_HELLO  "prompt-hello"   /* the GUI's prompt app, in the console session */
 #define HFP_OP_PROMPT_ANSWER "prompt-answer"  /* it: HFP_ANSWER_* for request "gen" */
+#define HFP_OP_CALIBRATE "calibrate"  /* the console user or root: measure the empty reader again,
+                                       * then one touch confirms (events: calibrating, place) */
+#define HFP_OP_DOCTOR    "doctor"     /* anyone: "checks" array of { name, state, message, fix } */
+#define HFP_OP_DEBUG     "debug"      /* "value" bool to switch (root); replies "debug", "images",
+                                       * "path". Images are deleted after 24 hours. */
 #define HFP_OP_AUTHORIZE "authorize"  /* root only (the authorization plugin): prompt on screen,
                                        * match an administrator's finger, reply "user" + "password"
                                        * for macOS to verify (builtin:authenticate) */
@@ -154,7 +173,7 @@
 #define HFP_EV_RETRY       "retry"
 #define HFP_EV_CALIBRATING "calibrating"
 /* to the prompt app (admin requests): show / update / close its window */
-#define HFP_EV_PROMPT_SHOW   "prompt-show"    /* "gen", "app", "right", "client", "message" */
+#define HFP_EV_PROMPT_SHOW   "prompt-show"    /* "gen", "kind", "app", "right", "client", "timeout" */
 #define HFP_EV_PROMPT_UPDATE "prompt-update"  /* "gen", "message" */
 #define HFP_EV_PROMPT_CLOSE  "prompt-close"   /* "gen" */
 

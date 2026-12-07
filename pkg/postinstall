@@ -30,6 +30,19 @@ grep -q "^[^#]*$HOME_DIR/lib/pam_hfp\.so" /etc/pam.d/sudo_local 2>/dev/null || r
 "$HOME_DIR/bin/hfp-sign" sign "$HOME_DIR/HFPAgent.app" \
   || echo "note: the agent keeps its ad-hoc signature (Accessibility may need granting again after upgrades)"
 
+# Accessibility: an entry made for an older signature shows as "on" but no longer applies to the
+# new helper (macOS then refuses to let it type). Clear it whenever the signature changed, or when
+# there was no helper before (a leftover from an earlier install); macOS asks again on first start.
+NEW_DR="$(codesign -d -r- "$HOME_DIR/HFPAgent.app" 2>/dev/null | grep '^designated')"
+OLD_DR="$(cat /var/run/hfp-agent-dr.old 2>/dev/null)"
+rm -f /var/run/hfp-agent-dr.old
+if [ -z "$OLD_DR" ] || [ "$OLD_DR" != "$NEW_DR" ]; then
+  rm -f /Users/*/Library/Caches/org.hackintoshfp.agent.prompted 2>/dev/null   # let it ask now
+  tccutil reset Accessibility org.hackintoshfp.agent >/dev/null 2>&1 \
+    && echo "Accessibility: cleared the old HFP Agent entry - allow it again when macOS asks" \
+    || echo "note: could not clear the old Accessibility entry (tccutil)"
+fi
+
 launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl kickstart -k system/org.hackintoshfp.hfpd || true
 
 CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"

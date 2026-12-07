@@ -1,6 +1,14 @@
 #!/bin/bash
 # Stop the daemon and the lock-screen agent before their files are replaced. Fingers, the
 # pairing key, the calibration and stored passwords are kept.
+# Remember the installed helper's signature: if the new one differs, its old Accessibility entry
+# no longer matches it (postinstall clears it so macOS asks afresh).
+AGENT_APP=/usr/local/hack-touchid/HFPAgent.app
+rm -f /var/run/hfp-agent-dr.old
+if [ -d "$AGENT_APP" ]; then
+  codesign -d -r- "$AGENT_APP" 2>/dev/null | grep '^designated' > /var/run/hfp-agent-dr.old || true
+fi
+
 launchctl bootout system/org.hackintoshfp.hfpd 2>/dev/null || true
 CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
 [ "$CONSOLE_UID" != 0 ] && launchctl bootout "gui/$CONSOLE_UID/org.hackintoshfp.agent" 2>/dev/null || true

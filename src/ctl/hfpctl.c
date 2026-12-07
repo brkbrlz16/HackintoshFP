@@ -123,7 +123,8 @@ static void usage(void)
     fprintf(stderr,
         "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
         "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n"
-        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs on|off\n");
+        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs on|off\n"
+        "              | calibrate | doctor | debug [on|off]\n");
 }
 
 int main(int argc, char **argv)
@@ -191,6 +192,15 @@ int main(int argc, char **argv)
         xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_REPAIR);
     } else if (!strcmp(cmd, "settings")) {
         xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_SETTINGS_GET);
+    } else if (!strcmp(cmd, "calibrate")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_CALIBRATE);
+    } else if (!strcmp(cmd, "doctor")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_DOCTOR);
+    } else if (!strcmp(cmd, "debug")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_DEBUG);
+        if (argi < argc && (!strcmp(argv[argi], "on") || !strcmp(argv[argi], "off")))
+            xpc_dictionary_set_bool(m, HFP_KEY_VALUE, !strcmp(argv[argi], "on"));
+        else if (argi < argc && strcmp(argv[argi], "status")) { usage(); return 2; }
     } else if (!strcmp(cmd, "set") && argi + 1 < argc &&
                (!strcmp(argv[argi + 1], "on") || !strcmp(argv[argi + 1], "off"))) {
         const char *name = argv[argi];
@@ -222,6 +232,8 @@ int main(int argc, char **argv)
     dispatch_source_set_event_handler(sig, ^{ send_cancel(); });
     dispatch_resume(sig);
 
+    if (!strcmp(cmd, "calibrate"))
+        printf("Recalibrating the reader. Keep your finger OFF the reader until it asks for a touch.\n");
     if (!strcmp(cmd, "enroll"))
         printf("Enrolling - rest your finger on the reader, lift, and move it a little each time.\n");
     xpc_object_t r = call(m);
@@ -279,7 +291,7 @@ int main(int argc, char **argv)
     } else if (!strcmp(cmd, "settings")) {
         static const struct { const char *key, *label; } rows[] = {
             { HFP_SET_UNLOCK,       "unlock (lock screen)       " },
-            { HFP_SET_AUTOFILL,     "autofill password prompts  " },
+            { HFP_SET_AUTOFILL,     "macOS password prompts     " },
             { HFP_SET_ADMIN,        "administrator requests     " },
             { HFP_SET_SUDO,         "sudo in Terminal           " },
             { HFP_SET_LOCK_MESSAGE, "lock-screen message        " },
@@ -291,6 +303,32 @@ int main(int argc, char **argv)
         printf("administrator              : %s\n", xpc_dictionary_get_bool(r, HFP_KEY_IS_ADMIN) ? "yes" : "no");
     } else if (!strcmp(cmd, "set")) {
         printf("%s is %s.\n", argv[argc - 2], argv[argc - 1]);
+    } else if (!strcmp(cmd, "calibrate")) {
+        printf("Done: the new calibration is saved.\n");
+    } else if (!strcmp(cmd, "debug")) {
+        printf("debug images: %s, %lld saved in %s (each is deleted after 24 hours)\n",
+               xpc_dictionary_get_bool(r, HFP_KEY_DEBUG) ? "on" : "off",
+               (long long)xpc_dictionary_get_int64(r, HFP_KEY_IMAGES), xpc_dictionary_get_string(r, HFP_KEY_PATH));
+        if (xpc_dictionary_get_bool(r, HFP_KEY_DEBUG))
+            printf("They are your fingerprints: share them only to debug, and delete them after.\n");
+    } else if (!strcmp(cmd, "doctor")) {
+        xpc_object_t arr = xpc_dictionary_get_value(r, HFP_KEY_CHECKS);
+        size_t n = arr ? xpc_array_get_count(arr) : 0;
+        int problems = 0;
+        for (size_t i = 0; i < n; i++) {
+            xpc_object_t d = xpc_array_get_value(arr, i);
+            const char *state = xpc_dictionary_get_string(d, HFP_KEY_STATE);
+            const char *fix = xpc_dictionary_get_string(d, HFP_KEY_FIX);
+            const char *mark = !strcmp(state, "ok") ? "ok  " : !strcmp(state, "fail") ? "FAIL" :
+                               !strcmp(state, "warn") ? "WARN" : "    ";
+            problems += !strcmp(state, "fail") || !strcmp(state, "warn");
+            printf("[%s] %-22s %s\n", mark, xpc_dictionary_get_string(d, HFP_KEY_NAME),
+                   xpc_dictionary_get_string(d, HFP_KEY_MESSAGE));
+            if (fix && (!strcmp(state, "fail") || !strcmp(state, "warn")))
+                printf("       %-22s fix: %s\n", "", fix);
+        }
+        printf(problems ? "\n%d thing(s) to look at.\n" : "\nAll good.\n", problems);
+        rc = problems ? 1 : 0;
     } else if (!strcmp(cmd, "repair")) {
         printf(xpc_dictionary_get_bool(r, HFP_KEY_REPAIRED) ? "Re-paired the reader to macOS.\n"
                                                              : "The reader was already paired to macOS.\n");

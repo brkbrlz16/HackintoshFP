@@ -101,6 +101,8 @@ while security delete-generic-password -s org.hackintoshfp.password /Library/Key
 
 if [ $PURGE = 1 ]; then
   [ -x "$HOME_DIR/bin/hfp-sign" ] && "$HOME_DIR/bin/hfp-sign" remove 2>/dev/null
+  # the certificate is gone, so the helper's Accessibility entry can never match again
+  tccutil reset Accessibility org.hackintoshfp.agent >/dev/null 2>&1 || true
   rm -rf "$HOME_DIR" "$SUPPORT" "$LOG_DIR"
   rm -f /Users/*/Library/Logs/HackintoshFP-agent.log 2>/dev/null
 else
@@ -119,7 +121,7 @@ else
   echo "the pairing key and the calibration (sudo hfp-uninstall --purge removes those too)."
 fi
 echo "Stored login passwords were removed from the System keychain."
-echo "If HFP Agent is still listed in Privacy & Security > Accessibility, remove it there with -."
+[ $PURGE = 1 ] || echo "HFP Agent stays allowed in Accessibility for a reinstall (--purge clears it)."
 if [ -d "/Library/PreferencePanes/FingerprintPassword.prefPane" ]; then
   echo "The Fingerprint & Password pane (HackintoshFPGUI) is still installed. To remove it:"
   echo "  sudo \"/Library/Application Support/HackintoshFPGUI/uninstall.sh\""
