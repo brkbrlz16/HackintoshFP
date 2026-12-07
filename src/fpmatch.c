@@ -29,7 +29,7 @@
 #include "fp_tmpl.h"
 #include "fp_enroll.h"
 
-#define FPMATCH_VERSION "0.10.0"
+#define FPMATCH_VERSION "0.11.0"
 
 /* How long to wait for a press, and how long without feeling one before the
  * baseline is retaken (a finger resting on the reader at start-up). */

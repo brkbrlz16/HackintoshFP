@@ -1,0 +1,6 @@
+#!/bin/bash
+# Stop a running daemon before its files are replaced. Fingers, the pairing key
+# and the calibration in /usr/local/hack-touchid are kept.
+LABEL=org.hackintoshfp.hfpd
+launchctl bootout system/$LABEL 2>/dev/null || true
+exit 0

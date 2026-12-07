@@ -17,6 +17,12 @@
 #include "fp_tmpl.h"
 #include "fp_enroll.h"
 #include "mock_dev.h"
+#include "hfp_store.h"
+#include "hfp_policy.h"
+#include "hfp_engine.h"
+#include "hfp-protocol.h"
+#include <unistd.h>
+#include <sys/stat.h>
 
 static int fails = 0, checks = 0;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; \
@@ -868,13 +874,13 @@ static void stage_images(mock_dev *m)
     for (int r = 0; r < FP_IMG_H; r++)
         for (int c = 0; c < FP_IMG_W; c++) {
             flat[r * FP_IMG_W + c] = 1500;
-            ridges[r * FP_IMG_W + c] = (c & 1) ? 400 : 2600;
+            ridges[r * FP_IMG_W + c] = (uint16_t)(450 + (c % 4) * 700 + (r * 13 + c * 7) % 300);
         }
     uint8_t exp[FP_IMG16_BYTES];
     uint16_t n = pack_image(ridges, data);
     /* the packer is the exact inverse of the unpacker */
     fp_unpack12_transpose(data + 5, FP_PACKED_BYTES, exp);
-    CHECK((exp[0] | (exp[1] << 8)) == 2600 && (exp[2] | (exp[3] << 8)) == 400);
+    CHECK((exp[0] | (exp[1] << 8)) == 450 && (exp[2] | (exp[3] << 8)) == 1157);
     memcpy(m->img_payload, data, n); m->img_payload_len = n;
     n = pack_image(flat, data);
     memcpy(m->base_payload, data, n); m->base_payload_len = n;
@@ -904,7 +910,7 @@ static void test_capture_press_recovers(void)
     CHECK(nnotes >= 2 && notes[0] == FP_NOTE_NO_FINGER && notes[nnotes - 1] == FP_NOTE_READY);
     CHECK(m.arms == 2 && mock_saw_cmd(&m, 0x36));
     CHECK(st.base_proven && st.base_dirty);            /* proven clean: worth saving */
-    CHECK((img[0] | (img[1] << 8)) == 2600);
+    CHECK((img[0] | (img[1] << 8)) == 450);
 
     /* A trusted, saved baseline captures on the first arm with no notes. */
     mock_init(&m); mock_attach(&m, &io); stage_images(&m);
@@ -953,9 +959,239 @@ static void test_capture_press_gives_up(void)
     CHECK(nnotes == 4 && notes[0] == FP_NOTE_FINGER_ON);
 }
 
+
+/* ---- 0.11: daemon pieces (store, Touch ID rules, engine on the simulated reader) ---- */
+
+static char g_tmp[256];
+static void make_tmp(void)
+{
+    if (g_tmp[0]) return;
+    snprintf(g_tmp, sizeof(g_tmp), "/tmp/hfp-test-%d", (int)getpid());
+    mkdir(g_tmp, 0700);
+}
+
+static void test_store(void)
+{
+    char root[300];
+    fp_tmpl t, u;
+    hfp_finger f[8];
+    uint8_t blob[32];
+    int id1 = 0, id2 = 0, id3 = 0;
+    make_tmp();
+    snprintf(root, sizeof(root), "%s/users", g_tmp);
+    CHECK(hfp_store_init(root) == 0);
+    CHECK(hfp_label_ok("Right index") && hfp_label_ok("Sağ işaret parmağı"));
+    CHECK(!hfp_label_ok("") && !hfp_label_ok("a\tb") && !hfp_label_ok("line\n"));
+    char longl[80]; memset(longl, 'x', 70); longl[70] = 0;
+    CHECK(!hfp_label_ok(longl));
+
+    CHECK(hfp_store_list(501, f, 8) == 0);
+    fp_tmpl_init(&t);
+    memset(blob, 7, sizeof(blob));
+    CHECK(fp_tmpl_add(&t, blob, sizeof(blob)) == 0);
+    CHECK(hfp_store_add(501, "Index", &t, &id1) == 0 && id1 == 1);
+    CHECK(hfp_store_add(501, "Thumb", &t, &id2) == 0 && id2 == 2);
+    CHECK(hfp_store_add(502, "Other user", &t, &id3) == 0 && id3 == 1);
+    CHECK(hfp_store_add(501, "bad\tlabel", &t, NULL) != 0);
+    CHECK(hfp_store_list(501, f, 8) == 2 && f[0].id == 1 && !strcmp(f[1].label, "Thumb"));
+    /* learned areas are reported; save only overwrites existing fingers */
+    CHECK(fp_tmpl_add_learned(&t, blob, sizeof(blob)) == 0);
+    CHECK(hfp_store_save(501, 2, &t) == 0);
+    CHECK(hfp_store_save(501, 9, &t) != 0);
+    CHECK(hfp_store_list(501, f, 8) == 2 && f[1].learned == 1 && f[0].learned == 0);
+    CHECK(hfp_store_load(501, 2, &u) == 0 && u.count == 2);
+    fp_tmpl_free(&u);
+    CHECK(hfp_store_rename(501, 1, "Left index") == 0);
+    CHECK(hfp_store_rename(501, 7, "nope") == -2);
+    CHECK(hfp_store_list(501, f, 8) == 2 && !strcmp(f[0].label, "Left index"));
+    /* remove: the id is not reused while... and the next one continues */
+    CHECK(hfp_store_remove(501, 1) == 0);
+    CHECK(hfp_store_remove(501, 1) == -2);
+    CHECK(hfp_store_list(501, f, 8) == 1 && f[0].id == 2);
+    CHECK(hfp_store_add(501, "Middle", &t, &id1) == 0 && id1 == 3);
+    uid_t users[8];
+    CHECK(hfp_store_users(users, 8) == 2);
+    /* files are private */
+    struct stat sb; char p[400];
+    snprintf(p, sizeof(p), "%s/501/3.tmpl", root);
+    CHECK(stat(p, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+    snprintf(p, sizeof(p), "%s/501", root);
+    CHECK(stat(p, &sb) == 0 && (sb.st_mode & 0777) == 0700);
+    fp_tmpl_free(&t);
+}
+
+static void test_policy(void)
+{
+    hfp_policy p, q;
+    char path[300];
+    int64_t boot = 1000, t0 = 5000;
+    hfp_policy_init(&p, boot);
+    CHECK(hfp_policy_check(&p, 501, t0) == HFP_POL_RESTART);        /* after startup */
+    CHECK(!strcmp(hfp_policy_reason(HFP_POL_RESTART), HFP_REASON_RESTART));
+    hfp_policy_password_ok(&p, 501, t0);
+    CHECK(hfp_policy_check(&p, 501, t0 + 10) == HFP_POL_OK);
+    CHECK(hfp_policy_check(&p, 502, t0 + 10) == HFP_POL_RESTART);   /* per user */
+    /* 48 hours */
+    CHECK(hfp_policy_check(&p, 501, t0 + 48 * 3600) == HFP_POL_OK);
+    CHECK(hfp_policy_check(&p, 501, t0 + 48 * 3600 + 1) == HFP_POL_48H);
+    /* 5 unrecognised fingers in a row; a match in between resets the count */
+    for (int i = 0; i < 4; i++) CHECK(hfp_policy_failed(&p, 501, t0) == HFP_POL_OK);
+    hfp_policy_matched(&p, 501);
+    for (int i = 0; i < 4; i++) CHECK(hfp_policy_failed(&p, 501, t0) == HFP_POL_OK);
+    CHECK(hfp_policy_failed(&p, 501, t0) == HFP_POL_ATTEMPTS);
+    hfp_policy_matched(&p, 501);    /* (a match can't happen while locked out; just the API) */
+    for (int i = 0; i < 5; i++) hfp_policy_failed(&p, 501, t0);
+    CHECK(hfp_policy_check(&p, 501, t0) == HFP_POL_ATTEMPTS);
+    hfp_policy_password_ok(&p, 501, t0 + 20);                       /* password clears it */
+    CHECK(hfp_policy_check(&p, 501, t0 + 30) == HFP_POL_OK);
+    /* clock jumping far back is treated as "too long" */
+    CHECK(hfp_policy_check(&p, 501, t0 - 10000) == HFP_POL_48H);
+
+    /* persistence: same boot keeps it, a new boot forgets it */
+    make_tmp();
+    snprintf(path, sizeof(path), "%s/policy.bin", g_tmp);
+    CHECK(hfp_policy_save(path, &p) == 0);
+    CHECK(hfp_policy_load(path, &q, boot) == 0);
+    CHECK(hfp_policy_check(&q, 501, t0 + 30) == HFP_POL_OK);
+    CHECK(hfp_policy_load(path, &q, boot + 1) == 1);
+    CHECK(hfp_policy_check(&q, 501, t0 + 30) == HFP_POL_RESTART);
+    unlink(path);
+    CHECK(hfp_policy_load(path, &q, boot) == 1);
+    /* many users: the table never overflows */
+    hfp_policy_init(&p, boot);
+    for (int i = 0; i < HFP_POLICY_USERS + 10; i++) hfp_policy_password_ok(&p, (uid_t)(600 + i), t0 + i);
+    CHECK(p.n == HFP_POLICY_USERS);
+    CHECK(hfp_policy_check(&p, (uid_t)(600 + HFP_POLICY_USERS + 9), t0 + 100) == HFP_POL_OK);
+}
+
+/* engine on the simulated reader */
+static mock_dev g_em;
+static int mock_open(void *ctx, fp_io *io) { (void)ctx; mock_attach(&g_em, io); return 0; }
+static int mock_open_missing(void *ctx, fp_io *io) { (void)ctx; (void)io; return -2; }
+static void mock_close(void *ctx, fp_io *io) { (void)ctx; (void)io; }
+
+static int n_events, n_progress, n_retry, n_fail_calls, stop_after;
+static void ev_count(void *ctx, const hfp_event *e)
+{
+    (void)ctx; n_events++;
+    if (!strcmp(e->ev, HFP_EV_PROGRESS)) n_progress++;
+    if (!strcmp(e->ev, HFP_EV_RETRY)) n_retry++;
+}
+static int fail_cb(void *ctx) { (void)ctx; n_fail_calls++; return stop_after && n_fail_calls >= stop_after; }
+
+static void engine_mock_reset(void)
+{
+    mock_init(&g_em);
+    stage_images(&g_em);
+    g_em.manual_sample = 1;
+    g_em.down_on_arm = 1; g_em.down_every_arm = 1;
+    g_em.lift_on_arm = 1;
+}
+
+static void test_engine(void)
+{
+    hfp_engine e;
+    hfp_transport tr = { mock_open, mock_close, NULL };
+    char key[300], basep[300];
+    make_tmp();
+    snprintf(key, sizeof(key), "%s/psk.bin", g_tmp);
+    snprintf(basep, sizeof(basep), "%s/baseline.bin", g_tmp);
+    setenv("FP_BASE_PATH", basep, 1);
+    unlink(key); unlink(basep);
+
+    /* no reader */
+    hfp_transport none = { mock_open_missing, mock_close, NULL };
+    hfp_engine_init(&e, &none, key);
+    CHECK(hfp_engine_begin(&e) == HFP_E_NO_DEVICE);
+
+    /* a reader in its bootloader is never written to */
+    engine_mock_reset();
+    strcpy(g_em.version, "MILAN_ST411SEC_IAP_12501");
+    hfp_engine_init(&e, &tr, key); e.use_tls = 0;
+    CHECK(hfp_engine_begin(&e) == HFP_E_PAIRING && g_em.writes == 0 && !e.open);
+
+    /* first session: the reader isn't ours -> paired once, key saved */
+    engine_mock_reset();
+    hfp_engine_init(&e, &tr, key); e.use_tls = 0;
+    CHECK(hfp_engine_begin(&e) == 0 && e.open && e.repaired && g_em.writes == 1);
+    struct stat sb;
+    CHECK(stat(key, &sb) == 0 && (sb.st_mode & 0777) == 0600 && sb.st_size == 32);
+    hfp_engine_end(&e);
+    CHECK(!e.open);
+    /* next session on the same reader: already ours, nothing written */
+    CHECK(hfp_engine_begin(&e) == 0 && !e.repaired && g_em.writes == 1);
+    hfp_engine_end(&e);
+    int rep = -1;
+    CHECK(hfp_engine_repair(&e, &rep) == 0 && rep == 0 && g_em.writes == 1);
+    /* Windows took it back: the next session re-pairs */
+    g_em.hash.data[0] ^= 0xFF;
+    CHECK(hfp_engine_repair(&e, &rep) == 0 && rep == 1 && g_em.writes == 2);
+
+    /* enroll 3 presses (no duplicate check: the simulated finger never moves) */
+    fp_tmpl t;
+    e.dup_score = 0;
+    n_events = n_progress = n_retry = 0;
+    CHECK(hfp_engine_enroll(&e, 3, &t, ev_count, NULL) == 0);
+    CHECK(t.count == 3 && n_progress == 3 && n_retry == 0);
+    CHECK(access(basep, F_OK) == 0);          /* baseline proven by a real press: saved */
+    fp_tmpl_free(&t);
+    /* with the duplicate check, an unmoving finger never completes enrollment */
+    e.dup_score = 15;
+    n_progress = n_retry = 0;
+    CHECK(hfp_engine_enroll(&e, 3, &t, ev_count, NULL) == HFP_E_TIMEOUT);
+    CHECK(n_progress == 1 && n_retry == 11 && t.count == 0);
+    e.dup_score = 50000;
+
+    /* verify: build a candidate from the finger the reader shows */
+    static uint8_t img16[FP_IMG16_BYTES];
+    uint8_t gray[FP_IMG_PX], other[FP_IMG_PX];
+    fp_unpack12_transpose(g_em.img_payload + 5, FP_PACKED_BYTES, img16);
+    fp_img16_to8_sigfm(img16, e.st.img_base, FP_IMG_W, FP_IMG_H, 1, gray);
+    fill_img(other, 42);
+    hfp_cand c[2];
+    memset(c, 0, sizeof(c));
+    c[0].uid = 501; c[0].id = 1; fp_tmpl_init(&c[0].t);
+    c[1].uid = 502; c[1].id = 4; fp_tmpl_init(&c[1].t);
+    CHECK(fp_enroll_add_image(&c[0].t, other, FP_IMG_W, FP_IMG_H) > 0);
+    CHECK(fp_enroll_add_image(&c[1].t, gray, FP_IMG_W, FP_IMG_H) > 0);
+    int match = -2, score = -1;
+    e.learn_min = 10;                       /* fake matcher scores 0..20 */
+    e.dup_score = 50000;
+    CHECK(hfp_engine_verify(&e, c, 2, 10, 3, ev_count, fail_cb, NULL, &match, &score) == 0);
+    CHECK(match == 1 && score == 20 && c[1].dirty && fp_tmpl_count_learned(&c[1].t) == 1);
+    /* only the wrong finger enrolled: every try counted as a failure */
+    n_fail_calls = 0; stop_after = 0;
+    CHECK(hfp_engine_verify(&e, c, 1, 10, 3, ev_count, fail_cb, NULL, &match, &score) == HFP_E_NO_MATCH);
+    CHECK(n_fail_calls == 3 && match == -1);
+    /* the rules say "password now" after the 2nd failure: stop there */
+    n_fail_calls = 0; stop_after = 2;
+    CHECK(hfp_engine_verify(&e, c, 1, 10, 3, ev_count, fail_cb, NULL, &match, &score) == HFP_E_STOPPED);
+    CHECK(n_fail_calls == 2);
+    stop_after = 0;
+    /* cancel stops it promptly */
+    e.cancel = 1;
+    long t0 = now_ms();
+    CHECK(hfp_engine_verify(&e, c, 2, 10, 3, ev_count, fail_cb, NULL, &match, &score) == HFP_E_CANCELLED);
+    CHECK(now_ms() - t0 < 1500);
+    e.cancel = 0;
+    /* nobody presses: times out */
+    g_em.down_on_arm = 0; g_em.down_every_arm = 0;
+    e.press_quiet_ms = 500;
+    t0 = now_ms();
+    { int vr = hfp_engine_verify(&e, c, 2, 3, 3, ev_count, fail_cb, NULL, &match, &score); if (vr != HFP_E_TIMEOUT) fprintf(stderr, "verify -> %d\n", vr); CHECK(vr == HFP_E_TIMEOUT); }
+    CHECK(now_ms() - t0 < 6000);
+    hfp_engine_end(&e);
+    fp_tmpl_free(&c[0].t); fp_tmpl_free(&c[1].t);
+    unsetenv("FP_BASE_PATH");
+    unlink(key); unlink(basep);
+}
+
 int main(void)
 {
     test_no_hang_with_finger_on();
+    test_store();
+    test_policy();
+    test_engine();
     test_tmpl_learned();
     test_verify_learn();
     test_base_store();

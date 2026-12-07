@@ -34,7 +34,7 @@
 #include "fp_capture.h"
 #include "fp_img.h"
 
-#define FPPAIR_VERSION "0.10.0"
+#define FPPAIR_VERSION "0.11.0"
 
 static const char *key_path(void)
 {

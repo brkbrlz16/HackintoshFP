@@ -67,7 +67,8 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
  * taken, so its press can't register) or the reader keeps triggering on
  * non-finger frames, recalibrate and keep waiting, until total_ms. On success
  * the baseline is marked proven (and dirty, if it wasn't before). 0 ok,
- * -2 nothing within total_ms, -3 I/O error. */
+ * -2 nothing within total_ms, -3 I/O error, -4 cancelled (io->cancel set).
+ * Every capture call returns -4 promptly once io->cancel is set. */
 int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                      uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
                      fp_note_fn note, void *ctx);

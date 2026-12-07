@@ -1,0 +1,96 @@
+/* hfp_engine.h - the daemon's use of the reader: session, pairing, enroll, verify
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Everything here blocks; the daemon runs it on its own serial queue. Plain C
+ * over fp_* so it runs against the simulated reader in the tests.
+ *
+ * A session = USB open + pairing checked (re-paired if Windows took the reader)
+ * + sensor configured + TLS + baseline. The daemon keeps one open for a short
+ * while after an operation and closes it on sleep.
+ */
+#ifndef HFP_ENGINE_H
+#define HFP_ENGINE_H
+
+#include <stdint.h>
+#include <sys/types.h>
+#include "fp_proto.h"
+#include "fp_tls.h"
+#include "fp_capture.h"
+#include "fp_tmpl.h"
+
+/* results */
+#define HFP_E_OK          0
+#define HFP_E_TIMEOUT    (-2)     /* no finger in time */
+#define HFP_E_IO         (-3)
+#define HFP_E_CANCELLED  (-4)
+#define HFP_E_NO_DEVICE  (-10)    /* reader not found / can't be opened */
+#define HFP_E_PAIRING    (-11)    /* not paired and couldn't (re)pair */
+#define HFP_E_TLS        (-12)    /* handshake failed */
+#define HFP_E_NO_MATCH   (-13)    /* verify: every try unrecognised */
+#define HFP_E_STOPPED    (-14)    /* verify: the fail callback asked to stop */
+
+typedef struct hfp_transport {
+    int  (*open)(void *ctx, fp_io *io);    /* 0 ok, -2 not found, other <0 error */
+    void (*close)(void *ctx, fp_io *io);
+    void *ctx;
+} hfp_transport;
+
+typedef struct hfp_event {
+    const char *ev;          /* HFP_EV_* */
+    int stage, stages, round;
+    const char *message;
+} hfp_event;
+typedef void (*hfp_event_fn)(void *ctx, const hfp_event *e);
+/* Called after each unrecognised press; nonzero = stop now (password required). */
+typedef int  (*hfp_fail_fn)(void *ctx);
+
+typedef struct hfp_engine {
+    hfp_transport tr;
+    char       key_path[256];
+    int        use_tls;       /* 0 only in tests (the simulated reader speaks plaintext) */
+    int        dup_score, learn_min, threshold;
+    int        press_quiet_ms;
+
+    int        open;
+    fp_io      io;
+    fp_tls    *tls;
+    fp_sensor_state st;
+    uint16_t   chipid;
+    uint8_t    otp[256];
+    uint16_t   otp_len;
+    int        repaired;      /* the last session start re-paired the reader */
+    volatile int cancel;
+    char       err[200];
+} hfp_engine;
+
+typedef struct hfp_cand {
+    uid_t   uid;
+    int     id;
+    fp_tmpl t;
+    int     dirty;            /* learned a new area: save it */
+} hfp_cand;
+
+void hfp_engine_init(hfp_engine *e, const hfp_transport *tr, const char *key_path);
+
+/* Open a session if none is open. HFP_E_* */
+int  hfp_engine_begin(hfp_engine *e);
+/* Close the session (releases the reader). Saves a proven baseline. */
+void hfp_engine_end(hfp_engine *e);
+/* Check the pairing now (opening the reader briefly if no session is open). */
+int  hfp_engine_repair(hfp_engine *e, int *repaired);
+
+/* Two-round enrollment into *out (initialised by the callee). HFP_E_* */
+int  hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out,
+                       hfp_event_fn ev, void *ctx);
+
+/* Up to `tries` presses within timeout_s, matched against the candidates.
+ * On a match: *match = index, *score, learning applied (cand.dirty). HFP_E_* */
+int  hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int tries,
+                       hfp_event_fn ev, hfp_fail_fn fail, void *ctx,
+                       int *match, int *score);
+
+/* Key file helpers (atomic, 0600). 0 ok. */
+int  hfp_key_load(const char *path, uint8_t key[32]);
+int  hfp_key_save(const char *path, const uint8_t key[32]);
+
+#endif

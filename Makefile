@@ -5,6 +5,8 @@
 #   make         build build/fpprobe and build/fppair (no OpenCV needed)
 #   make test    build and run the tests against a simulated reader
 #   make fpmatch build build/fpmatch (enroll/verify) - needs OpenCV 4
+#   make daemon  build build/hfpd, hfpctl, pam_hfp.so, hfp-pamcheck (macOS, OpenCV 4)
+#   make pkg     daemon + scripts/build-pkg.sh -> build/HackintoshFP-daemon.pkg
 #   make clean
 
 CFLAGS ?= -O2 -g
@@ -24,6 +26,7 @@ PAIR_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c \
 
 TEST_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c \
             src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c \
+            src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c \
             tests/mock_dev.c tests/fake_sigfm.c tests/test_main.c
 
 # fpmatch: C glue + SIGFM C++ (OpenCV 4)
@@ -33,7 +36,16 @@ MATCH_C := src/fp_proto.c src/fp_tls.c src/fp_img.c src/fp_base.c \
 
 MATCH_OBJ := $(MATCH_C:src/%.c=$(BUILD)/%.o)
 
-HEADERS := $(wildcard src/*.h src/sigfm/*.h tests/*.h)
+# hfpd: the daemon (macOS: XPC, IOKit, PAM checkpw) + SIGFM
+DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair.c \
+            src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c \
+            src/fp_enroll.c src/fp_usb.c \
+            src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c \
+            src/daemon/hfpd_sys.c src/daemon/hfpd.c
+
+DAEMON_OBJ := $(DAEMON_C:src/%.c=$(BUILD)/%.o)
+
+HEADERS := $(wildcard src/*.h src/sigfm/*.h src/daemon/*.h tests/*.h)
 
 UNAME := $(shell uname -s)
 
@@ -128,7 +140,7 @@ PROBE_LIBS += -lm
 PAIR_LIBS  += -lm
 TEST_LIBS  += -lm
 
-.PHONY: all test fpmatch clean
+.PHONY: all test fpmatch daemon pkg clean
 
 # Default build
 all: $(BUILD)/fpprobe $(BUILD)/fppair
@@ -147,7 +159,7 @@ $(BUILD)/fppair: $(PAIR_SRC) $(HEADERS) | $(BUILD)
 
 # Unit tests
 $(BUILD)/fptests: $(TEST_SRC) $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -Itests \
+	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -Itests -Isrc/daemon \
 		-o $@ $(TEST_SRC) $(TEST_LIBS)
 
 test: $(BUILD)/fptests
@@ -158,7 +170,8 @@ fpmatch: $(BUILD)/fpmatch
 
 # Compile C source files
 $(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) $(USB_CFLAGS) $(CRYPTO_CFLAGS) \
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Isrc/daemon $(USB_CFLAGS) $(CRYPTO_CFLAGS) \
 		-c $< -o $@
 
 # Compile SIGFM C++ source
@@ -170,6 +183,29 @@ $(BUILD)/sigfm.o: src/sigfm/sigfm.cpp $(HEADERS) | $(BUILD)
 $(BUILD)/fpmatch: $(MATCH_OBJ) $(BUILD)/sigfm.o
 	$(CXX) -o $@ $(MATCH_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS)
 	$(SIGN) $@
+
+# Daemon, client, PAM module, PAM load checker (macOS)
+daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck
+
+$(BUILD)/hfpd: $(DAEMON_OBJ) $(BUILD)/sigfm.o
+	$(CXX) -o $@ $(DAEMON_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS) -lpam
+	$(SIGN) $@
+
+$(BUILD)/hfpctl: src/ctl/hfpctl.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/ctl/hfpctl.c
+	$(SIGN) $@
+
+# OpenPAM loads modules with dlopen: a Mach-O bundle exporting pam_sm_*
+$(BUILD)/pam_hfp.so: src/pam/pam_hfp.c $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/daemon -fvisibility=hidden -bundle -o $@ src/pam/pam_hfp.c -lpam
+	$(SIGN) $@
+
+$(BUILD)/hfp-pamcheck: src/tools/hfp-pamcheck.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/tools/hfp-pamcheck.c -lpam
+	$(SIGN) $@
+
+pkg: daemon
+	bash scripts/build-pkg.sh
 
 # Build directory
 $(BUILD):

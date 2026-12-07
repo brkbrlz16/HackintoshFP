@@ -41,9 +41,13 @@ int fp_enroll_add_image_ex(fp_tmpl *t, const uint8_t *gray8, int w, int h,
                            int dup_score, int *best_out);
 
 /* Near-duplicate cut-off for enrollment (GOODIX_ENROLL_DUP_SCORE, default
- * FP_ENROLL_DEFAULT_DUP). Same-spot re-presses score in the thousands; a
- * shifted placement of the same finger scores tens to hundreds. */
-#define FP_ENROLL_DEFAULT_DUP 2000
+ * FP_ENROLL_DEFAULT_DUP). Measured on a real 27c6:5125 (after the SIGFM pair
+ * fix): presses overlapping ~75% or more score from ~40k into the millions,
+ * presses overlapping ~50% score in the thousands to tens of thousands, other
+ * fingers score 0. 50000 rejects only presses that add little new area.
+ * The same value caps learning: a verify scoring this high is mostly a copy
+ * of a stored view and adds nothing. */
+#define FP_ENROLL_DEFAULT_DUP 50000
 int fp_enroll_dup_threshold(void);
 
 /* Best SIGFM match score of a probe image against every blob in t.

@@ -164,15 +164,12 @@ static void name_path(const char *name, char *out, size_t cap)
     snprintf(out, cap, "%s/%s.tmpl", fp_tmpl_dir(), name);
 }
 
-int fp_tmpl_save(const char *name, const fp_tmpl *t)
+int fp_tmpl_write_path(const char *path, const fp_tmpl *t)
 {
-    if (!safe_name(name))
-        return -1;
     uint8_t *buf; size_t len;
     if (fp_tmpl_serialize(t, &buf, &len) != 0)
         return -1;
-    char path[600], tmp[640];
-    name_path(name, path, sizeof(path));
+    char tmp[700];
     snprintf(tmp, sizeof(tmp), "%s.new", path);
     /* Write a new file (root-only from the start), then swap it in, so a
      * crash mid-write never leaves a damaged template behind. */
@@ -191,25 +188,41 @@ int fp_tmpl_save(const char *name, const fp_tmpl *t)
     return ok ? 0 : -1;
 }
 
-int fp_tmpl_load(const char *name, fp_tmpl *t)
+int fp_tmpl_read_path(const char *path, fp_tmpl *t)
 {
-    if (!safe_name(name))
-        return -1;
-    char path[600];
-    name_path(name, path, sizeof(path));
+    fp_tmpl_init(t);
     FILE *f = fopen(path, "rb");
     if (!f)
         return -1;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (n <= 0 || n > 4 * 1024 * 1024) { fclose(f); return -1; }
+    if (n <= 0 || n > 16 * 1024 * 1024) { fclose(f); return -1; }
     uint8_t *buf = malloc((size_t)n);
     int ok = buf && fread(buf, 1, (size_t)n, f) == (size_t)n;
     fclose(f);
     int r = ok ? fp_tmpl_parse(buf, (size_t)n, t) : -1;
     free(buf);
     return r;
+}
+
+int fp_tmpl_save(const char *name, const fp_tmpl *t)
+{
+    if (!safe_name(name))
+        return -1;
+    char path[600];
+    name_path(name, path, sizeof(path));
+    return fp_tmpl_write_path(path, t);
+}
+
+int fp_tmpl_load(const char *name, fp_tmpl *t)
+{
+    fp_tmpl_init(t);
+    if (!safe_name(name))
+        return -1;
+    char path[600];
+    name_path(name, path, sizeof(path));
+    return fp_tmpl_read_path(path, t);
 }
 
 int fp_tmpl_delete(const char *name)

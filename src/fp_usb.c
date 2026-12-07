@@ -182,6 +182,7 @@ int fp_usb_open(fp_io *io, char *desc, size_t desc_len)
     io->write = usb_write;
     io->read = usb_read;
     io->sleep_ms = usb_sleep;
+    io->cancel = NULL;
     return 0;
 }
 

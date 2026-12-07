@@ -223,6 +223,8 @@ static int next_payload(fp_tls *tls, fp_io *io, struct acc *a,
     int deadline = tmo_ms > 0 ? tmo_ms : 200;
     long hard_end = mono_ms() + deadline + 200;
     while (deadline > 0 && mono_ms() < hard_end) {
+        if (io->cancel && *io->cancel)
+            return -4;                 /* the caller gave up (daemon cancel) */
         if (acc_take(a, out, outlen, cap))
             return 1;
         uint16_t flen = 0;
@@ -270,7 +272,7 @@ int fp_capture_image_direct(fp_tls *tls, fp_io *io, uint8_t *img16,
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
         if (r < 0)
-            return -3;
+            return r == -4 ? -4 : -3;
         if (r == 0) { deadline -= 200; continue; }
         if (fp_parse_image_payload(pl, plen, img16, FP_IMG16_BYTES, size) == 0)
             return 0;
@@ -406,6 +408,7 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
         while (deadline > 0 && mono_ms() < hard_end) {
             uint16_t plen = sizeof(pl);
             int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
+            if (r == -4) return -4;
             if (r <= 0) { deadline -= 200; continue; }
             int irq = fdt_irq_status(pl, plen);
             if (irq < 0) continue;
@@ -425,7 +428,10 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
 int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st)
 {
     uint16_t sz = 0;
-    if (fp_capture_image_direct(tls, io, st->img_base, &sz, 4000) != 0 || sz != FP_IMG16_BYTES)
+    int r = fp_capture_image_direct(tls, io, st->img_base, &sz, 4000);
+    if (r == -4)
+        return -4;
+    if (r != 0 || sz != FP_IMG16_BYTES)
         return -1;
     st->img_base_valid = 1;
     return 0;
@@ -457,13 +463,23 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     long hard_end = mono_ms() + deadline;
     int rejects = 0;
 
-    arm_fdt_down(io, st);
+    /* Throw away anything still queued from an earlier press (an operation
+     * that was cancelled, a lift event): an old image must never be taken as
+     * a new touch. */
     ap->len = 0;
+    for (int i = 0; i < 64; i++) {
+        uint16_t dl = sizeof(pl);
+        int d = next_payload(tls, io, ap, pl, &dl, sizeof(pl), 30);
+        if (d == -4) return -4;
+        if (d <= 0) break;
+    }
+    ap->len = 0;
+    arm_fdt_down(io, st);
     int img_req = 0;
     while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), 200);
-        if (r < 0) return -3;
+        if (r < 0) return r == -4 ? -4 : -3;
         if (r == 0) { deadline -= 200; continue; }
 
         int irq = fdt_irq_status(pl, plen);
@@ -505,8 +521,10 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
 
 static void pause_ms(fp_io *io, int ms)
 {
-    if (io->sleep_ms)
-        io->sleep_ms(io->ctx, ms);
+    if (!io->sleep_ms)
+        return;
+    for (int left = ms; left > 0 && !(io->cancel && *io->cancel); left -= 50)
+        io->sleep_ms(io->ctx, left < 50 ? left : 50);
 }
 
 int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
@@ -515,6 +533,8 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     int r = -1;
     pause_ms(io, 1500);
     for (int tries = 0; tries < 4; tries++) {
+        if (io->cancel && *io->cancel)
+            return -4;
         r = fp_fdt_sample_base(tls, io, st);
         if (r != -2)
             break;
@@ -523,8 +543,9 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     }
     if (r != 0)
         return r;
-    if (fp_fdt_capture_base_image(tls, io, st) != 0)
-        return -1;
+    r = fp_fdt_capture_base_image(tls, io, st);
+    if (r != 0)
+        return r == -4 ? -4 : -1;
     st->base_proven = 0;          /* trusted once a finger registers against it */
     st->base_dirty = 0;
     return 0;
@@ -543,14 +564,14 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             return -2;
         int slice = quiet_ms < left ? quiet_ms : (int)left;
         int r = fp_capture_image_fdt(tls, io, st, img16, size, slice);
-        if (r == 0 || r == -3)
+        if (r == 0 || r == -3 || r == -4)
             return r;
         if (end - mono_ms() < 3000)
             return -2;                /* no time left to recalibrate and wait */
         if (note) note(ctx, r == FP_CAPTURE_REJECTED ? FP_NOTE_REJECTS : FP_NOTE_NO_FINGER);
         int c = fp_fdt_recalibrate(tls, io, st, note, ctx);
-        if (c == -3)
-            return -3;
+        if (c == -3 || c == -4)
+            return c;
         if (note) note(ctx, FP_NOTE_READY);
     }
 }
@@ -563,7 +584,7 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
     while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, &fdt_acc, pl, &plen, sizeof(pl), 200);
-        if (r < 0) return -3;
+        if (r < 0) return r == -4 ? -4 : -3;
         if (r == 0) { deadline -= 200; continue; }
         int irq = fdt_irq_status(pl, plen);
         if (irq < 0)

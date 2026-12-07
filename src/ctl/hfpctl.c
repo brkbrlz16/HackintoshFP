@@ -1,0 +1,247 @@
+/* hfpctl - command-line client for hfpd
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Modelled on RidgeKey's ridgekeyctl (MIT, (c) labrouss).
+ *
+ *   hfpctl status
+ *   hfpctl list
+ *   hfpctl enroll [NAME] [-n PRESSES]   asks for your password
+ *   hfpctl verify [-t SECONDS]
+ *   hfpctl rename ID NAME
+ *   hfpctl delete ID                    asks for your password
+ *   hfpctl password                     type your password to turn fingerprint back on
+ *   sudo hfpctl repair                  re-pair the reader now if Windows took it
+ *   -u USER (root only)  act for another user
+ *
+ * Exit codes: 0 ok / match, 1 failed / no match, 2 usage, 3 daemon not reachable.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <readpassphrase.h>
+#include <xpc/xpc.h>
+#include <dispatch/dispatch.h>
+#include "hfp-protocol.h"
+
+static xpc_connection_t g_conn;
+static dispatch_queue_t g_q;
+static int g_last_stage = -1;
+
+static void on_event(xpc_object_t ev)
+{
+    const char *e = xpc_dictionary_get_string(ev, HFP_KEY_EVENT);
+    const char *msg = xpc_dictionary_get_string(ev, HFP_KEY_MESSAGE);
+    int64_t stage = xpc_dictionary_get_int64(ev, HFP_KEY_STAGE);
+    int64_t stages = xpc_dictionary_get_int64(ev, HFP_KEY_STAGES);
+    int64_t round = xpc_dictionary_get_int64(ev, HFP_KEY_ROUND);
+    if (!e)
+        return;
+    if (!strcmp(e, HFP_EV_PLACE)) {
+        if (stages && round == 2 && g_last_stage < 0) {
+            printf("\nAdjust your grip: now rest the edges of your fingertip on the reader\n"
+                   "(left side, right side, tip).\n");
+            g_last_stage = 0;
+        }
+        if (stages)
+            printf("  place your finger (%lld/%lld)...\n", (long long)stage + 1, (long long)stages);
+        else
+            printf("Touch the fingerprint reader...\n");
+    } else if (!strcmp(e, HFP_EV_LIFT)) {
+        printf("  %s\n", msg ? msg : "lift your finger");
+    } else if (!strcmp(e, HFP_EV_PROGRESS)) {
+        printf("    ok (%lld of %lld)\n", (long long)stage, (long long)stages);
+    } else if (!strcmp(e, HFP_EV_RETRY)) {
+        printf("    %s\n", msg ? msg : "try again");
+    } else if (!strcmp(e, HFP_EV_CALIBRATING)) {
+        printf("    (not feeling a finger - if one is resting on the reader, lift it; recalibrating)\n");
+    }
+    fflush(stdout);
+}
+
+static int connect_daemon(void)
+{
+    g_q = dispatch_queue_create("org.hackintoshfp.hfpctl", DISPATCH_QUEUE_SERIAL);
+    g_conn = xpc_connection_create_mach_service(HFP_SERVICE_NAME, g_q,
+                                                XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    xpc_connection_set_event_handler(g_conn, ^(xpc_object_t ev) {
+        if (xpc_get_type(ev) == XPC_TYPE_DICTIONARY)
+            on_event(ev);
+    });
+    xpc_connection_resume(g_conn);
+    return 0;
+}
+
+static void send_cancel(void)
+{
+    xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_CANCEL);
+    xpc_connection_send_message(g_conn, m);
+    xpc_release(m);
+}
+
+/* Send and wait. Returns the reply (retained) or NULL if the daemon is unreachable. */
+static xpc_object_t call(xpc_object_t msg)
+{
+    xpc_object_t r = xpc_connection_send_message_with_reply_sync(g_conn, msg);
+    if (xpc_get_type(r) != XPC_TYPE_DICTIONARY) {
+        xpc_release(r);
+        return NULL;
+    }
+    return r;
+}
+
+static int report_error(xpc_object_t r)
+{
+    const char *err = xpc_dictionary_get_string(r, HFP_KEY_ERROR);
+    const char *msg = xpc_dictionary_get_string(r, HFP_KEY_MESSAGE);
+    fprintf(stderr, "%s (%s)\n", msg && *msg ? msg : "failed", err ? err : "?");
+    if (err && !strcmp(err, HFP_ERR_PASSWORD_REQUIRED))
+        fprintf(stderr, "Run `hfpctl password` (or use sudo once with your password) to turn it back on.\n");
+    return 1;
+}
+
+static void ask_password(char *buf, size_t cap, const char *prompt)
+{
+    if (!readpassphrase(prompt, buf, cap, RPP_ECHO_OFF | RPP_REQUIRE_TTY))
+        buf[0] = 0;
+}
+
+static void usage(void)
+{
+    fprintf(stderr,
+        "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
+        "              | rename ID NAME | delete ID | password | repair\n");
+}
+
+int main(int argc, char **argv)
+{
+    const char *user = NULL;
+    int argi = 1;
+    if (argi + 1 < argc && !strcmp(argv[argi], "-u")) { user = argv[argi + 1]; argi += 2; }
+    /* `sudo hfpctl ...` means the user who ran sudo, not root */
+    if (!user && geteuid() == 0 && getenv("SUDO_USER") && *getenv("SUDO_USER"))
+        user = getenv("SUDO_USER");
+    if (argi >= argc) { usage(); return 2; }
+    const char *cmd = argv[argi++];
+    if (!strcmp(cmd, "--version")) { printf("hfpctl %s\n", HFP_VERSION); return 0; }
+
+    connect_daemon();
+    xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+    if (user)
+        xpc_dictionary_set_string(m, HFP_KEY_USER, user);
+    char pw[256] = "";
+    int needs_pw = 0;
+
+    if (!strcmp(cmd, "status")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_STATUS);
+    } else if (!strcmp(cmd, "list")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_LIST);
+    } else if (!strcmp(cmd, "enroll")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_ENROLL);
+        for (; argi < argc; argi++) {
+            if (!strcmp(argv[argi], "-n") && argi + 1 < argc)
+                xpc_dictionary_set_int64(m, HFP_KEY_PRESSES, atoi(argv[++argi]));
+            else
+                xpc_dictionary_set_string(m, HFP_KEY_LABEL, argv[argi]);
+        }
+        needs_pw = geteuid() != 0;
+    } else if (!strcmp(cmd, "verify")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_VERIFY);
+        if (argi + 1 < argc && !strcmp(argv[argi], "-t"))
+            xpc_dictionary_set_int64(m, HFP_KEY_TIMEOUT, atoi(argv[argi + 1]));
+    } else if (!strcmp(cmd, "rename") && argi + 1 < argc) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_RENAME);
+        xpc_dictionary_set_int64(m, HFP_KEY_ID, atoi(argv[argi]));
+        xpc_dictionary_set_string(m, HFP_KEY_LABEL, argv[argi + 1]);
+    } else if (!strcmp(cmd, "delete") && argi < argc) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_DELETE);
+        xpc_dictionary_set_int64(m, HFP_KEY_ID, atoi(argv[argi]));
+        needs_pw = geteuid() != 0;
+    } else if (!strcmp(cmd, "password")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_PASSWORD);
+        needs_pw = 1;
+    } else if (!strcmp(cmd, "repair")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_REPAIR);
+    } else {
+        usage();
+        return 2;
+    }
+
+    if (needs_pw) {
+        ask_password(pw, sizeof(pw), "Password: ");
+        if (!pw[0]) { fprintf(stderr, "No password given.\n"); return 1; }
+        xpc_dictionary_set_string(m, HFP_KEY_PASSWORD, pw);
+        memset(pw, 0, sizeof(pw));
+    }
+
+    /* Ctrl-C while waiting for a finger: cancel the operation */
+    signal(SIGINT, SIG_IGN);
+    dispatch_source_t sig = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, g_q);
+    dispatch_source_set_event_handler(sig, ^{ send_cancel(); });
+    dispatch_resume(sig);
+
+    if (!strcmp(cmd, "enroll"))
+        printf("Enrolling - rest your finger on the reader, lift, and move it a little each time.\n");
+    xpc_object_t r = call(m);
+    xpc_release(m);
+    if (!r) {
+        fprintf(stderr, "The fingerprint service (hfpd) isn't running. "
+                        "Install it, or: sudo launchctl kickstart -k system/%s\n", HFP_SERVICE_NAME);
+        return 3;
+    }
+    if (!xpc_dictionary_get_bool(r, HFP_KEY_OK))
+        return report_error(r);
+
+    int rc = 0;
+    if (!strcmp(cmd, "status")) {
+        printf("hfpd %s\n", xpc_dictionary_get_string(r, HFP_KEY_VERSION));
+        printf("reader        : %s\n", xpc_dictionary_get_bool(r, HFP_KEY_DEVICE) ? "found" : "not found (yet)");
+        printf("paired        : %s\n", xpc_dictionary_get_bool(r, HFP_KEY_PAIRED) ? "yes (macOS key)" : "not confirmed");
+        printf("busy          : %s\n", xpc_dictionary_get_bool(r, HFP_KEY_BUSY) ? "yes" : "no");
+        const char *cu = xpc_dictionary_get_string(r, HFP_KEY_CONSOLE_USER);
+        printf("console user  : %s%s\n", cu && *cu ? cu : "(login window)",
+               xpc_dictionary_get_bool(r, HFP_KEY_SCREEN_LOCKED) ? " (locked)" : "");
+        if (xpc_dictionary_get_bool(r, HFP_KEY_PW_REQUIRED))
+            printf("fingerprint   : off until you use your password (%s)\n",
+                   xpc_dictionary_get_string(r, HFP_KEY_REASON));
+        else
+            printf("fingerprint   : on\n");
+    } else if (!strcmp(cmd, "list")) {
+        xpc_object_t arr = xpc_dictionary_get_value(r, HFP_KEY_FINGERS);
+        size_t n = arr ? xpc_array_get_count(arr) : 0;
+        printf("%s: %zu finger%s\n", xpc_dictionary_get_string(r, HFP_KEY_USER), n, n == 1 ? "" : "s");
+        for (size_t i = 0; i < n; i++) {
+            xpc_object_t d = xpc_array_get_value(arr, i);
+            printf("  %3lld  %s", (long long)xpc_dictionary_get_int64(d, HFP_KEY_ID),
+                   xpc_dictionary_get_string(d, HFP_KEY_LABEL));
+            int64_t l = xpc_dictionary_get_int64(d, HFP_KEY_LEARNED);
+            if (l) printf("   (+%lld learned area%s)", (long long)l, l == 1 ? "" : "s");
+            printf("\n");
+        }
+        if (xpc_dictionary_get_bool(r, HFP_KEY_PW_REQUIRED))
+            printf("Fingerprint is off until you use your password (%s): hfpctl password\n",
+                   xpc_dictionary_get_string(r, HFP_KEY_REASON));
+    } else if (!strcmp(cmd, "enroll")) {
+        printf("\nEnrolled '%s' (id %lld).\n", xpc_dictionary_get_string(r, HFP_KEY_LABEL),
+               (long long)xpc_dictionary_get_int64(r, HFP_KEY_ID));
+    } else if (!strcmp(cmd, "verify")) {
+        if (xpc_dictionary_get_bool(r, HFP_KEY_MATCHED)) {
+            printf("MATCH: '%s' (score %lld)\n", xpc_dictionary_get_string(r, HFP_KEY_LABEL),
+                   (long long)xpc_dictionary_get_int64(r, HFP_KEY_SCORE));
+        } else {
+            printf("No match.\n");
+            rc = 1;
+        }
+    } else if (!strcmp(cmd, "repair")) {
+        printf(xpc_dictionary_get_bool(r, HFP_KEY_REPAIRED) ? "Re-paired the reader to macOS.\n"
+                                                             : "The reader was already paired to macOS.\n");
+    } else if (!strcmp(cmd, "password")) {
+        printf("Fingerprint is on.\n");
+    } else {
+        printf("Done.\n");
+    }
+    xpc_release(r);
+    return rc;
+}

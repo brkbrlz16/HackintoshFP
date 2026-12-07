@@ -48,6 +48,10 @@ int  fp_tmpl_count_learned(const fp_tmpl *t);
 int  fp_tmpl_serialize(const fp_tmpl *t, uint8_t **out, size_t *outlen);
 int  fp_tmpl_parse(const uint8_t *buf, size_t len, fp_tmpl *t);
 
+/* Read/write one template file at an explicit path (atomic write, mode 0600). */
+int  fp_tmpl_write_path(const char *path, const fp_tmpl *t);
+int  fp_tmpl_read_path(const char *path, fp_tmpl *t);
+
 /* File store, keyed by finger name. Path: <dir>/<name>.tmpl, mode 0600. */
 const char *fp_tmpl_dir(void);
 int  fp_tmpl_save(const char *name, const fp_tmpl *t);

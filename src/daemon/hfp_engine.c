@@ -1,0 +1,393 @@
+/* hfp_engine.c - the daemon's use of the reader: session, pairing, enroll, verify
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+#include <stdint.h>
+#include <sys/random.h>
+#include "hfp_engine.h"
+#include "hfp-protocol.h"
+#include "fp_probe.h"
+#include "fp_pair.h"
+#include "fp_base.h"
+#include "fp_img.h"
+#include "fp_enroll.h"
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+void hfp_engine_init(hfp_engine *e, const hfp_transport *tr, const char *key_path)
+{
+    memset(e, 0, sizeof(*e));
+    e->tr = *tr;
+    snprintf(e->key_path, sizeof(e->key_path), "%s", key_path ? key_path : HFP_KEY_FILE);
+    e->use_tls = 1;
+    e->dup_score = fp_enroll_dup_threshold();
+    e->learn_min = fp_learn_min_score();
+    e->threshold = fp_sigfm_threshold();
+    e->press_quiet_ms = 8000;
+}
+
+/* ---------------- key file ---------------- */
+
+int hfp_key_load(const char *path, uint8_t key[32])
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, key, 32);
+    close(fd);
+    return n == 32 ? 0 : -1;
+}
+
+int hfp_key_save(const char *path, const uint8_t key[32])
+{
+    char tmp[300];
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return -1;
+    int ok = write(fd, key, 32) == 32 && fsync(fd) == 0;
+    close(fd);
+    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (!ok) unlink(tmp);
+    return ok ? 0 : -1;
+}
+
+/* ---------------- pairing ---------------- */
+
+static int read_hash(fp_io *io, uint8_t hash[32], int *present)
+{
+    uint8_t buf[256];
+    uint16_t bl = sizeof(buf);
+    int st = -1;
+    *present = 0;
+    int r = fp_mcu_read(io, FP_DT_PSK_HASH, buf, &bl, &st);
+    if (r < 0)
+        return r;
+    if (st != 0)
+        return 0;
+    if (bl < 40)
+        return -2;
+    memcpy(hash, buf + 8, 32);
+    *present = 1;
+    return 0;
+}
+
+/* Make sure the reader uses our key; re-pair (key slot only) if it doesn't.
+ * Same safety as `fppair --ensure`: refuses when the reader is in its
+ * bootloader, and firmware/calibration commands can't be sent at all. */
+static int ensure_paired(hfp_engine *e)
+{
+    uint8_t key[32], want[32], got[32];
+    int present = 0;
+    e->repaired = 0;
+    if (hfp_key_load(e->key_path, key) == 0 && fp_key_hash(key, want) == 0 &&
+        read_hash(&e->io, got, &present) == 0 && present && memcmp(want, got, 32) == 0) {
+        memset(key, 0, sizeof(key));
+        return 0;
+    }
+    memset(key, 0, sizeof(key));
+
+    /* not ours: identify the reader first (read-only) */
+    fp_probe_result res;
+    FILE *null = fopen("/dev/null", "w");
+    if (!null)
+        return HFP_E_PAIRING;
+    int saved = fp_write_enabled;
+    fp_write_enabled = 0;
+    int pr = fp_probe_run(&e->io, NULL, NULL, null, &res);
+    fp_write_enabled = saved;
+    fclose(null);
+    if (pr < 0 || !res.answered) {
+        snprintf(e->err, sizeof(e->err), "the reader did not answer");
+        return HFP_E_PAIRING;
+    }
+    if (res.in_bootloader) {
+        snprintf(e->err, sizeof(e->err), "the reader is in its bootloader - not pairing");
+        return HFP_E_PAIRING;
+    }
+
+    uint8_t psk[32], tlv[FP_PAIR_TLV_MAX];
+    if (getentropy(psk, sizeof(psk)) != 0)
+        return HFP_E_PAIRING;
+    int tl = fp_pair_build_tlv(psk, tlv, sizeof(tlv));
+    int r = -1;
+    if (tl > 0) {
+        fp_write_enabled = 1;
+        r = fp_mcu_write(&e->io, tlv, (uint16_t)tl);
+        fp_write_enabled = 0;
+    }
+    memset(tlv, 0, sizeof(tlv));
+    int ok = 0;
+    if (r == 0 && fp_key_hash(psk, want) == 0 && read_hash(&e->io, got, &present) == 0 &&
+        present && memcmp(want, got, 32) == 0)
+        ok = hfp_key_save(e->key_path, psk) == 0;
+    memset(psk, 0, sizeof(psk));
+    if (!ok) {
+        snprintf(e->err, sizeof(e->err), "re-pairing the reader did not complete");
+        return HFP_E_PAIRING;
+    }
+    e->repaired = 1;
+    return 0;
+}
+
+/* ---------------- session ---------------- */
+
+static int open_transport(hfp_engine *e)
+{
+    memset(&e->io, 0, sizeof(e->io));
+    int r = e->tr.open(e->tr.ctx, &e->io);
+    if (r != 0) {
+        snprintf(e->err, sizeof(e->err), r == -2 ? "no reader found" : "could not open the reader (%d)", r);
+        return HFP_E_NO_DEVICE;
+    }
+    e->io.cancel = &e->cancel;
+    return 0;
+}
+
+static void note_cb(void *ctx, int n)
+{
+    void **pair = ctx;                     /* { hfp_event_fn, user ctx } */
+    hfp_event_fn fn = (hfp_event_fn)(uintptr_t)pair[0];
+    if (!fn)
+        return;
+    hfp_event ev = { 0 };
+    if (n == FP_NOTE_NO_FINGER || n == FP_NOTE_REJECTS) ev.ev = HFP_EV_CALIBRATING;
+    else if (n == FP_NOTE_FINGER_ON) { ev.ev = HFP_EV_LIFT; ev.message = "a finger is on the reader"; }
+    else if (n == FP_NOTE_READY) ev.ev = HFP_EV_PLACE;
+    else return;
+    fn(pair[1], &ev);
+}
+
+int hfp_engine_begin(hfp_engine *e)
+{
+    static const uint8_t ds[2] = { 1, 2 }, z2[2] = { 0, 0 };
+    if (e->open)
+        return 0;
+    e->err[0] = 0;
+    int r = open_transport(e);
+    if (r)
+        return r;
+    fp_send_nop(&e->io);
+    if (e->io.sleep_ms) e->io.sleep_ms(e->io.ctx, 10);
+    (void)fp_cmd_wait(&e->io, FP_CMD_SET_DRV_STATE, ds, 2, NULL, NULL, 200);
+
+    r = ensure_paired(e);
+    if (r) { e->tr.close(e->tr.ctx, &e->io); return r; }
+
+    e->chipid = 0; e->otp_len = 0;
+    { uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16]; uint16_t rl = sizeof(rsp);
+      if (fp_cmd_wait(&e->io, FP_CMD_CHIPREG_READ, q, 5, rsp, &rl, 500) == 0 && rl >= 3)
+          e->chipid = (uint16_t)(rsp[1] | (rsp[2] << 8)); }
+    { uint8_t z[2] = { 0, 0 }; uint16_t rl = sizeof(e->otp);
+      if (fp_cmd_wait(&e->io, FP_CMD_READ_OTP, z, 2, e->otp, &rl, 500) == 0) e->otp_len = rl; }
+    fp_sensor_config(&e->io, e->otp, e->otp_len, e->chipid, &e->st);
+
+    e->tls = NULL;
+    if (e->use_tls) {
+        uint8_t psk[32];
+        char err[200] = "";
+        if (hfp_key_load(e->key_path, psk) != 0) {
+            e->tr.close(e->tr.ctx, &e->io);
+            snprintf(e->err, sizeof(e->err), "no pairing key");
+            return HFP_E_PAIRING;
+        }
+        e->tls = fp_tls_server_new(psk);
+        memset(psk, 0, sizeof(psk));
+        if (!e->tls) { e->tr.close(e->tr.ctx, &e->io); return HFP_E_TLS; }
+        fp_send_cmd(&e->io, FP_CMD_TLS_INIT, z2, 2);
+        if (fp_tls_pump_handshake(e->tls, &e->io, err, sizeof(err)) != 0) {
+            snprintf(e->err, sizeof(e->err), "TLS handshake failed: %s", err);
+            fp_tls_free(e->tls); e->tls = NULL;
+            e->tr.close(e->tr.ctx, &e->io);
+            return HFP_E_TLS;
+        }
+        fp_send_cmd(&e->io, FP_CMD_TLS_CONFIRM, z2, 2);
+    }
+
+    if (fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) != 0) {
+        void *pair[2] = { NULL, NULL };
+        r = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, pair);
+        if (r == -4) {
+            if (e->tls) { fp_tls_free(e->tls); e->tls = NULL; }
+            e->tr.close(e->tr.ctx, &e->io);
+            return HFP_E_CANCELLED;
+        }
+        /* any other failure heals during capture (self-repairing press wait) */
+    }
+    e->open = 1;
+    return 0;
+}
+
+static void save_base(hfp_engine *e)
+{
+    if (e->st.base_proven && e->st.base_dirty &&
+        fp_base_save(&e->st, e->chipid, e->otp, e->otp_len) == 0)
+        e->st.base_dirty = 0;
+}
+
+void hfp_engine_end(hfp_engine *e)
+{
+    if (!e->open)
+        return;
+    save_base(e);
+    if (e->tls) { fp_tls_free(e->tls); e->tls = NULL; }
+    e->tr.close(e->tr.ctx, &e->io);
+    e->open = 0;
+}
+
+int hfp_engine_repair(hfp_engine *e, int *repaired)
+{
+    static const uint8_t ds[2] = { 1, 2 };
+    if (repaired) *repaired = 0;
+    if (e->open)
+        hfp_engine_end(e);
+    int r = open_transport(e);
+    if (r)
+        return r;
+    fp_send_nop(&e->io);
+    if (e->io.sleep_ms) e->io.sleep_ms(e->io.ctx, 10);
+    (void)fp_cmd_wait(&e->io, FP_CMD_SET_DRV_STATE, ds, 2, NULL, NULL, 200);
+    r = ensure_paired(e);
+    if (repaired) *repaired = e->repaired;
+    e->tr.close(e->tr.ctx, &e->io);
+    return r;
+}
+
+/* ---------------- capture ---------------- */
+
+static void emit(hfp_event_fn fn, void *ctx, const char *ev, int stage, int stages,
+                 int round, const char *msg)
+{
+    if (!fn)
+        return;
+    hfp_event x = { ev, stage, stages, round, msg };
+    fn(ctx, &x);
+}
+
+/* One press -> the 8-bit image the matcher wants. HFP_E_* */
+static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev, void *ctx)
+{
+    static uint8_t img16[FP_IMG16_BYTES];
+    uint16_t size = 0;
+    void *pair[2] = { (void *)(uintptr_t)ev, ctx };
+    int r = fp_capture_press(e->tls, &e->io, &e->st, img16, &size, total_ms,
+                             e->press_quiet_ms, note_cb, pair);
+    if (r == -4 || e->cancel) return HFP_E_CANCELLED;
+    if (r == -3) return HFP_E_IO;
+    if (r != 0 || size != FP_IMG16_BYTES) return HFP_E_TIMEOUT;
+    save_base(e);
+    fp_img16_to8_sigfm(img16, e->st.img_base_valid ? e->st.img_base : NULL,
+                       FP_IMG_W, FP_IMG_H, 1, gray8);
+    return 0;
+}
+
+static void wait_lift(hfp_engine *e, hfp_event_fn ev, void *ctx)
+{
+    emit(ev, ctx, HFP_EV_LIFT, 0, 0, 0, NULL);
+    fp_fdt_wait_finger_up(e->tls, &e->io, &e->st, 10000);
+    if (e->io.sleep_ms && !e->cancel) e->io.sleep_ms(e->io.ctx, 300);
+}
+
+int hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out, hfp_event_fn ev, void *ctx)
+{
+    fp_tmpl_init(out);
+    if (presses < 1) presses = 1;
+    if (presses > FP_TMPL_MAX_ENROLLED) presses = FP_TMPL_MAX_ENROLLED;
+    int r = hfp_engine_begin(e);
+    if (r)
+        return r;
+    int n1 = (presses * 3 + 4) / 5;
+    if (n1 < 1) n1 = 1;
+    int got = 0, tries = 0;
+    while (got < presses && tries < presses * 4) {
+        uint8_t gray[FP_IMG_PX];
+        int round = got < n1 ? 1 : 2;
+        tries++;
+        emit(ev, ctx, HFP_EV_PLACE, got, presses, round, NULL);
+        r = capture(e, gray, 30000, ev, ctx);
+        if (r) {
+            fp_tmpl_free(out);
+            return r;
+        }
+        int best = 0;
+        int kp = fp_enroll_add_image_ex(out, gray, FP_IMG_W, FP_IMG_H, e->dup_score, &best);
+        if (kp == FP_ENROLL_DUPLICATE)
+            emit(ev, ctx, HFP_EV_RETRY, got, presses, round, "same spot as before - move your finger a little");
+        else if (kp < 0)
+            emit(ev, ctx, HFP_EV_RETRY, got, presses, round, "couldn't read that - try again");
+        else if (kp < FP_ENROLL_MIN_KEYPOINTS)
+            emit(ev, ctx, HFP_EV_RETRY, got, presses, round, "too light - press a little more firmly");
+        else {
+            got++;
+            emit(ev, ctx, HFP_EV_PROGRESS, got, presses, got < n1 ? 1 : 2, NULL);
+        }
+        if (got < presses)
+            wait_lift(e, ev, ctx);
+        if (e->cancel) { fp_tmpl_free(out); return HFP_E_CANCELLED; }
+    }
+    if (got < presses) {
+        fp_tmpl_free(out);
+        return HFP_E_TIMEOUT;
+    }
+    return 0;
+}
+
+int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int tries,
+                      hfp_event_fn ev, hfp_fail_fn fail, void *ctx, int *match, int *score)
+{
+    *match = -1;
+    *score = 0;
+    if (n <= 0)
+        return HFP_E_NO_MATCH;
+    if (timeout_s <= 0) timeout_s = HFP_TIMEOUT_DEFAULT;
+    if (tries <= 0) tries = HFP_TRIES_DEFAULT;
+    int r = hfp_engine_begin(e);
+    if (r)
+        return r;
+    long end = now_ms() + (long)timeout_s * 1000L;
+    for (int a = 1; a <= tries; a++) {
+        long left = end - now_ms();
+        if (left < 1000)
+            return HFP_E_TIMEOUT;
+        uint8_t gray[FP_IMG_PX];
+        emit(ev, ctx, HFP_EV_PLACE, 0, 0, 0, NULL);
+        r = capture(e, gray, (int)left, ev, ctx);
+        if (r)
+            return r;
+        int best = 0, bi = -1;
+        for (int i = 0; i < n; i++) {
+            int s = fp_verify_image(&c[i].t, gray, FP_IMG_W, FP_IMG_H);
+            if (s > best) { best = s; bi = i; }
+        }
+        if (bi >= 0 && best >= e->threshold) {
+            int learned = 0;
+            if (e->learn_min > 0 && best >= e->learn_min && best < e->dup_score) {
+                fp_verify_learn(&c[bi].t, gray, FP_IMG_W, FP_IMG_H, e->learn_min,
+                                e->dup_score, &learned);
+                if (learned) c[bi].dirty = 1;
+            }
+            *match = bi;
+            *score = best;
+            return 0;
+        }
+        if (fail && fail(ctx))
+            return HFP_E_STOPPED;
+        if (a < tries) {
+            emit(ev, ctx, HFP_EV_RETRY, a, tries, 0, "not recognised - try again");
+            wait_lift(e, ev, ctx);
+            if (e->cancel) return HFP_E_CANCELLED;
+        }
+    }
+    return HFP_E_NO_MATCH;
+}

@@ -63,6 +63,11 @@ int fp_base_parse(const uint8_t *buf, size_t len, uint16_t chipid,
 const char *fp_base_path(void)
 {
     static char p[512];
+    const char *ov = getenv("FP_BASE_PATH");      /* tests */
+    if (ov && *ov) {
+        snprintf(p, sizeof(p), "%s", ov);
+        return p;
+    }
     if (geteuid() == 0) {
         mkdir("/usr/local/hack-touchid", 0755);
         snprintf(p, sizeof(p), "/usr/local/hack-touchid/baseline.bin");

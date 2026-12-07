@@ -9,7 +9,7 @@
 #include "fp_proto.h"
 #include "fp_dpapi.h"
 
-#define FP_PROBE_VERSION "0.10.0"
+#define FP_PROBE_VERSION "0.11.0"
 
 enum fp_seal_kind {
     FP_SEAL_UNKNOWN = 0,

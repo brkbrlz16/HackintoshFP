@@ -7,18 +7,13 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 
 | Milestone | State |
 |---|---|
-| 0. Read-only probe (`fpprobe`): firmware, chip ID, OTP, pairing records | done (0.1) |
-| 0b. Probe 0.2: decode the Windows DPAPI seal, check a recovered key | done |
-| 1a. Windows key reuse: blocked - driver seals its PSK with a secret we can't reproduce | abandoned |
-| 1b. `fppair`: give macOS its own pairing key + verify | **this build** |
-| 2a. `fppair --handshake`: TLS 1.2 PSK session (Mac as server) | **this build** |
-| 2b. `fppair --capture`: sensor bring-up + one 80x64 image (direct exposure) | **this build** |
-| 2c. `fppair --scan`: finger-detection capture + baseline | **this build** |
-| 3. `fpmatch` enroll + match (SIGFM/OpenCV 4) | working; 0.10 adds saved calibration, two-round enrollment and learning |
-| 4. macOS integration + auto-repair helper (`--ensure` done) | later |
-| 2. Finger detection and image capture (80x64) | |
-| 3. Enrollment and matching | |
-| 4. Lock screen, admin dialogs, `sudo`; settings pane | |
+| 0. Read-only probe (`fpprobe`): firmware, chip ID, OTP, pairing records | done |
+| 1. Windows key reuse: blocked - the driver seals its key with a secret we can't reproduce | abandoned |
+| 1b. `fppair`: macOS's own pairing key, TLS session, image capture, finger detection | done |
+| 2. `fpmatch` enroll + match (SIGFM/OpenCV 4): calibration, two-round enrollment, learning | done (0.11 retunes the cut-offs) |
+| 3. `hfpd` background service + `hfpctl` + fingerprint for `sudo` (see `docs/DAEMON.md`) | **this build** |
+| 4. Lock screen and admin dialogs | next |
+| 5. Settings pane (separate repo) and its installer | later |
 
 ## The reader
 
@@ -40,7 +35,8 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 ## Building
 
 GitHub Actions builds on `macos-26-intel` (see `.github/workflows/build.yml`)
-and uploads `fpprobe-macos-x86_64`. libusb and libcrypto are linked
+and uploads the tools (`hackintoshfp-macos-x86_64`) and the service installer
+(`hackintoshfp-daemon-pkg`). libusb and libcrypto are linked
 statically, so the binary needs nothing from Homebrew.
 
 Locally on a Mac: `brew install libusb openssl@3 && make && make test`.

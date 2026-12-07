@@ -1,0 +1,148 @@
+/* hfpd_sys.c - the macOS facts the daemon needs
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pwd.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <IOKit/IOMessage.h>
+#include <security/pam_appl.h>
+#include "hfpd_sys.h"
+
+static int dict_bool(CFDictionaryRef d, CFStringRef key)
+{
+    CFTypeRef v = CFDictionaryGetValue(d, key);
+    return v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+}
+
+hfp_console hfp_console_get(void)
+{
+    hfp_console s = { HFP_NO_CONSOLE_USER, 0 };
+    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (!root)
+        return s;
+    CFTypeRef users = IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"),
+                                                      kCFAllocatorDefault, 0);
+    IOObjectRelease(root);
+    if (!users)
+        return s;
+    if (CFGetTypeID(users) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)users;
+        for (CFIndex i = 0; i < CFArrayGetCount(arr); i++) {
+            CFDictionaryRef d = CFArrayGetValueAtIndex(arr, i);
+            if (CFGetTypeID(d) != CFDictionaryGetTypeID() ||
+                !dict_bool(d, CFSTR("kCGSSessionOnConsoleKey")))
+                continue;
+            CFTypeRef uidv = CFDictionaryGetValue(d, CFSTR("kCGSSessionUserIDKey"));
+            int uid = -1;
+            /* uid < 500: system accounts (the login window itself) */
+            if (uidv && CFGetTypeID(uidv) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)uidv, kCFNumberIntType, &uid) && uid >= 500) {
+                s.uid = (uid_t)uid;
+                s.locked = dict_bool(d, CFSTR("CGSSessionScreenIsLocked"));
+            }
+            break;
+        }
+    }
+    CFRelease(users);
+    return s;
+}
+
+uid_t hfp_autologin_uid(void)
+{
+    uid_t r = HFP_NO_CONSOLE_USER;
+    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("autoLoginUser"),
+                              CFSTR("/Library/Preferences/com.apple.loginwindow"));
+    if (!v)
+        return r;
+    if (CFGetTypeID(v) == CFStringGetTypeID()) {
+        char name[256];
+        if (CFStringGetCString((CFStringRef)v, name, sizeof(name), kCFStringEncodingUTF8)) {
+            struct passwd *pw = getpwnam(name);
+            if (pw)
+                r = pw->pw_uid;
+        }
+    }
+    CFRelease(v);
+    return r;
+}
+
+static int checkpw_conv(int n, const struct pam_message **msg, struct pam_response **resp,
+                        void *data)
+{
+    struct pam_response *r = calloc((size_t)n, sizeof(*r));
+    if (!r)
+        return PAM_BUF_ERR;
+    for (int i = 0; i < n; i++)
+        if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF || msg[i]->msg_style == PAM_PROMPT_ECHO_ON)
+            r[i].resp = strdup((const char *)data);
+    *resp = r;
+    return PAM_SUCCESS;
+}
+
+int hfp_check_password(const char *user, const char *password)
+{
+    struct pam_conv conv = { checkpw_conv, (void *)password };
+    pam_handle_t *pamh = NULL;
+    if (!user || !*user || !password || !*password)
+        return 0;
+    int rc = pam_start("checkpw", user, &conv, &pamh);
+    if (rc != PAM_SUCCESS)
+        return 0;
+    pam_set_item(pamh, PAM_AUTHTOK, password);
+    rc = pam_authenticate(pamh, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
+    pam_end(pamh, rc);
+    return rc == PAM_SUCCESS;
+}
+
+int64_t hfp_boot_time(void)
+{
+    struct timeval tv;
+    size_t len = sizeof(tv);
+    int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+    if (sysctl(mib, 2, &tv, &len, NULL, 0) != 0)
+        return 0;
+    return (int64_t)tv.tv_sec;
+}
+
+/* ---- sleep / wake ---- */
+
+static io_connect_t   g_root_port;
+static hfp_power_fn   g_power_fn;
+
+static void power_cb(void *refcon, io_service_t service, natural_t type, void *arg)
+{
+    (void)refcon; (void)service;
+    switch (type) {
+    case kIOMessageCanSystemSleep:
+        IOAllowPowerChange(g_root_port, (long)arg);
+        break;
+    case kIOMessageSystemWillSleep:
+        if (g_power_fn) g_power_fn(0);
+        IOAllowPowerChange(g_root_port, (long)arg);
+        break;
+    case kIOMessageSystemHasPoweredOn:
+        if (g_power_fn) g_power_fn(1);
+        break;
+    default:
+        break;
+    }
+}
+
+int hfp_power_watch(dispatch_queue_t queue, hfp_power_fn fn)
+{
+    IONotificationPortRef port = NULL;
+    io_object_t notifier = 0;
+    g_power_fn = fn;
+    g_root_port = IORegisterForSystemPower(NULL, &port, power_cb, &notifier);
+    if (!g_root_port)
+        return -1;
+    IONotificationPortSetDispatchQueue(port, queue);
+    return 0;
+}

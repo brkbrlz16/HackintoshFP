@@ -1,0 +1,19 @@
+#!/bin/bash
+# Fix ownership/permissions (the module is loaded into sudo as root), then start the daemon.
+set -e
+HOME_DIR=/usr/local/hack-touchid
+PLIST=/Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
+
+chown -R root:wheel "$HOME_DIR/bin" "$HOME_DIR/lib" "$PLIST"
+chmod 755 "$HOME_DIR" "$HOME_DIR/bin" "$HOME_DIR/lib"
+chmod 755 "$HOME_DIR"/bin/*
+chmod 444 "$HOME_DIR/lib/pam_hfp.so"
+[ -d "$HOME_DIR/lib/libs" ] && chmod 755 "$HOME_DIR/lib/libs" && chmod 444 "$HOME_DIR"/lib/libs/* 2>/dev/null || true
+chmod 644 "$PLIST"
+mkdir -p /Library/Logs/HackintoshFP
+mkdir -p /usr/local/bin
+ln -sf "$HOME_DIR/bin/hfpctl" /usr/local/bin/hfpctl 2>/dev/null || true
+ln -sf "$HOME_DIR/bin/hfp-sudo" /usr/local/bin/hfp-sudo 2>/dev/null || true
+
+launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl kickstart -k system/org.hackintoshfp.hfpd || true
+exit 0

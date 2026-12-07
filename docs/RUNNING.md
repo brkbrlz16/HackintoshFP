@@ -1,5 +1,10 @@
 # Running the tools
 
+> **New in 0.11:** a background service that does all of this for you and
+> adds fingerprint for `sudo`. See `docs/DAEMON.md`. The tools below still work
+> for diagnosis.
+
+
 Two programs:
 
 - **fpprobe** - read-only. Reports firmware, chip ID, calibration and the
@@ -120,14 +125,15 @@ fingertip, then ("adjust your grip") its edges and tip. Lift completely between
 presses and move a little each time: the sensor is only 80x64 pixels (about
 4 x 3 mm), so the template is a patchwork of small views. A press in the same
 spot as an earlier one is rejected ("same spot as before"); that cut-off is
-`GOODIX_ENROLL_DUP_SCORE` (default 2000).
+`GOODIX_ENROLL_DUP_SCORE` (default 50000, about 75% overlap; it was 2000 in
+0.10.0, which also threw away presses that were half new).
 
 **Verify** gives you up to 3 presses (lift between them). A score of exactly 0
 means that press landed on a part of the finger the template doesn't have yet.
 
 **Learning.** Like Touch ID, a verify that matches confidently (score 150 or
 more, `GOODIX_LEARN_MIN_SCORE`) and shows a part of the finger the template
-lacks is added to that finger ("learned a new part of 'index'"). Up to 16
+lacks (scores below the duplicate cut-off) is added to that finger ("learned a new part of 'index'"). Up to 16
 learned areas are kept per finger, oldest replaced first; your enrollment
 presses are never replaced. Presses that don't match are never learned.
 `GOODIX_LEARN=0` turns this off.

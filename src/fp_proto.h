@@ -42,6 +42,7 @@ typedef struct fp_io {
     int (*write)(void *ctx, const uint8_t *buf, size_t n);
     int (*read)(void *ctx, uint8_t *buf, size_t cap, int tmo_ms);
     void (*sleep_ms)(void *ctx, int ms);   /* may be NULL */
+    volatile int *cancel;                  /* may be NULL; nonzero stops captures (-4) */
 } fp_io;
 
 extern int fp_verbose;   /* hex-dump frames to stderr (production reads redacted) */

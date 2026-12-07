@@ -1,0 +1,107 @@
+#!/bin/bash
+# hfp-sudo - turn fingerprint authentication for sudo on or off.
+#
+#   sudo hfp-sudo enable     add pam_hfp to /etc/pam.d/sudo_local (finger first, then password)
+#   sudo hfp-sudo disable    remove it again
+#   hfp-sudo status
+#
+# Adapted from RidgeKey's ridgekey-sudo (MIT, (c) 2026 Konstantinos (labrouss)).
+#
+# Safety:
+#   - Uses sudo_local, which macOS includes from /etc/pam.d/sudo and keeps across updates.
+#     /etc/pam.d/sudo itself is never edited.
+#   - Before editing, proves OpenPAM can load the module (a throwaway "hfp-check" service).
+#   - The line is "sufficient": no match / timeout / Ctrl-C / daemon down -> password prompt.
+#   - A backup of sudo_local is kept next to it.
+# If sudo ever breaks, fix it with an admin password prompt that doesn't use sudo:
+#   osascript -e 'do shell script "sed -i \"\" /pam_hfp/d /etc/pam.d/sudo_local" with administrator privileges'
+set -euo pipefail
+
+PAMD="${HFP_PAM_DIR:-/etc/pam.d}"            # override for tests only
+HFP_HOME="${HFP_HOME:-/usr/local/hack-touchid}"
+MODULE="$HFP_HOME/lib/pam_hfp.so"
+PAMCHECK="$HFP_HOME/bin/hfp-pamcheck"
+LOCAL="$PAMD/sudo_local"
+TAG="# HackintoshFP fingerprint (hfp-sudo)"
+LINE="auth       sufficient     $MODULE"
+
+die() { echo "hfp-sudo: $*" >&2; exit 1; }
+is_enabled() { [ -f "$LOCAL" ] && grep -q '^[^#]*pam_hfp\.so' "$LOCAL"; }
+
+need_root() {
+  [ -n "${HFP_PAM_DIR:-}" ] && return 0
+  [ "$(id -u)" = 0 ] || die "run with sudo"
+}
+
+# The module is loaded into sudo as root: it and every folder above it must be
+# root-owned and not writable by anyone else.
+check_module_perms() {
+  local p="$MODULE"
+  [ -f "$p" ] || die "$p not found - install the package first"
+  [ -n "${HFP_PAM_DIR:-}" ] && return 0
+  while [ "$p" != "/" ]; do
+    read -r mode owner < <(stat -f '%Lp %Su' "$p")
+    [ "$owner" = root ] || die "$p is owned by $owner, not root"
+    [ $(( 8#$mode & 8#022 )) -eq 0 ] || die "$p is group/world writable ($mode)"
+    p="$(dirname "$p")"
+  done
+}
+
+load_check() {
+  local svc="$PAMD/hfp-check" out
+  [ -x "$PAMCHECK" ] || die "$PAMCHECK not found - reinstall"
+  printf 'auth       sufficient     %s noop\nauth       required       pam_deny.so\n' "$MODULE" > "$svc"
+  chmod 444 "$svc"
+  out="$("$PAMCHECK" hfp-check "${SUDO_USER:-$(id -un)}" 2>&1)" || true
+  rm -f "$svc"
+  echo "$out" | grep -q '^result=PAM_AUTH_ERR$' \
+    || die "OpenPAM could not load the module - sudo_local NOT changed. Output:
+$out"
+  echo "    module load check passed"
+}
+
+do_enable() {
+  need_root
+  check_module_perms
+  [ -z "${HFP_PAM_DIR:-}" ] && { grep -q 'sudo_local' "$PAMD/sudo" \
+    || die "$PAMD/sudo does not include sudo_local (needs macOS 14 or later)"; }
+  if is_enabled; then echo "Fingerprint for sudo is already on."; return 0; fi
+  [ -n "${HFP_SKIP_LOAD_CHECK:-}" ] || load_check
+
+  local tmp
+  tmp="$(mktemp "$PAMD/.sudo_local.XXXXXX")"
+  {
+    echo "$TAG"
+    echo "$LINE"
+    if [ -f "$LOCAL" ]; then
+      cp -p "$LOCAL" "$LOCAL.hfp-backup"
+      grep -v 'pam_hfp\.so' "$LOCAL" | grep -vF "$TAG" || true
+    else
+      echo "# sudo_local: local config file which survives system update and is included for sudo"
+    fi
+  } > "$tmp"
+  chmod 444 "$tmp"
+  [ -z "${HFP_PAM_DIR:-}" ] && chown root:wheel "$tmp"
+  mv -f "$tmp" "$LOCAL"
+  echo "On: sudo asks for your fingerprint first, then your password."
+  echo "Try it in a NEW Terminal window:  sudo -k; sudo -v"
+}
+
+do_disable() {
+  need_root
+  if ! is_enabled; then echo "Fingerprint for sudo is already off."; return 0; fi
+  local tmp
+  tmp="$(mktemp "$PAMD/.sudo_local.XXXXXX")"
+  { grep -v 'pam_hfp\.so' "$LOCAL" | grep -vF "$TAG" || true; } > "$tmp"
+  chmod 444 "$tmp"
+  [ -z "${HFP_PAM_DIR:-}" ] && chown root:wheel "$tmp"
+  mv -f "$tmp" "$LOCAL"
+  echo "Off: sudo uses your password only."
+}
+
+case "${1:-status}" in
+  enable)  do_enable ;;
+  disable) do_disable ;;
+  status)  if is_enabled; then echo "on ($LOCAL)"; else echo "off"; fi ;;
+  *)       echo "usage: hfp-sudo enable|disable|status"; exit 2 ;;
+esac

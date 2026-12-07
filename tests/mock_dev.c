@@ -113,6 +113,10 @@ static void handle(mock_dev *m, const uint8_t *f)
             push_frame(m, 0x20, m->img_payload, m->img_payload_len);
         m->finger_down = 0;
         break;
+    case 0x34:                 /* arm finger-up */
+        if (m->lift_on_arm)
+            mock_push_fdt(m, 0x200);
+        break;
     case 0x36:                 /* FDT manual sample */
         if (m->manual_sample)
             mock_push_fdt(m, 0x100);
@@ -213,6 +217,7 @@ void mock_attach(mock_dev *m, fp_io *io)
     io->write = m_write;
     io->read = m_read;
     io->sleep_ms = NULL;
+    io->cancel = NULL;
 }
 
 int mock_saw_cmd(const mock_dev *m, uint8_t cmd)
