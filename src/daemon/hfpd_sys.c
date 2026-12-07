@@ -73,6 +73,37 @@ uid_t hfp_autologin_uid(void)
     return r;
 }
 
+#define LW_DOMAIN CFSTR("/Library/Preferences/com.apple.loginwindow")
+
+int hfp_lw_text_get(char *out, size_t cap)
+{
+    int r = -1;
+    CFPreferencesAppSynchronize(LW_DOMAIN);
+    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("LoginwindowText"), LW_DOMAIN);
+    if (!v)
+        return -1;
+    if (CFGetTypeID(v) == CFStringGetTypeID() &&
+        CFStringGetCString((CFStringRef)v, out, (CFIndex)cap, kCFStringEncodingUTF8))
+        r = 0;
+    CFRelease(v);
+    return r;
+}
+
+int hfp_lw_text_set(const char *text)
+{
+    CFStringRef s = NULL;
+    if (text) {
+        s = CFStringCreateWithCString(kCFAllocatorDefault, text, kCFStringEncodingUTF8);
+        if (!s)
+            return -1;
+    }
+    CFPreferencesSetAppValue(CFSTR("LoginwindowText"), s, LW_DOMAIN);
+    int ok = CFPreferencesAppSynchronize(LW_DOMAIN);
+    if (s)
+        CFRelease(s);
+    return ok ? 0 : -1;
+}
+
 static int checkpw_conv(int n, const struct pam_message **msg, struct pam_response **resp,
                         void *data)
 {

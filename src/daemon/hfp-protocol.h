@@ -38,17 +38,22 @@
  *   password-check: "password-stored", "password-valid"
  *   unlock:  "matched" bool, and when matched "password" (agent only)
  *   authorize: "user", "password", "reused" bool (plugin only)
+ *   settings-get: one bool per HFP_SET_*, "password-stored", "is-admin", "finger-count",
+ *            "password-required" + "reason", "device", "paired", "version"
+ *   autofill: like unlock
  */
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.12.0"
+#define HFP_VERSION        "0.13.0"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
 #define HFP_KEY_FILE       HFP_HOME "/psk.bin"
 #define HFP_USERS_DIR      HFP_HOME "/users"
 #define HFP_POLICY_FILE    HFP_HOME "/policy.bin"
+#define HFP_SETTINGS_FILE  HFP_HOME "/settings"          /* system-wide switches */
+#define HFP_USER_SETTINGS  "settings"                     /* in HFP_USERS_DIR/<uid>/ */
 #define HFP_LOG_DIR        "/Library/Logs/HackintoshFP"
 #define HFP_SUPPORT_DIR    "/Library/Application Support/HackintoshFP"
 
@@ -104,6 +109,15 @@
 #define HFP_KEY_CLIENT_PID "client-pid"  /* authorize: that app's pid (0 = unknown) */
 #define HFP_KEY_CALLER_PID "caller-pid"  /* authorize: process that submitted it (log only) */
 #define HFP_KEY_REUSED    "reused"       /* authorize: approved from the touch moments ago */
+#define HFP_KEY_SETTING   "setting"      /* settings-set: which switch (HFP_SET_*) */
+#define HFP_KEY_VALUE     "value"        /* settings-set: bool */
+#define HFP_KEY_IS_ADMIN  "is-admin"     /* settings-get: the caller is an administrator */
+#define HFP_KEY_GEN       "gen"          /* prompt events/answers: which request */
+#define HFP_KEY_APP       "app"          /* prompt-show: the app asking ("System Settings") */
+#define HFP_KEY_ANSWER    "answer"       /* prompt-answer: HFP_ANSWER_* */
+#define HFP_ANSWER_USE_PASSWORD "use-password"  /* macOS's password dialog instead */
+#define HFP_ANSWER_CANCEL       "cancel"        /* cancel the whole request */
+#define HFP_KEY_FINGER_COUNT "finger-count"
 
 /* operations */
 #define HFP_OP_STATUS    "status"     /* anyone */
@@ -122,6 +136,13 @@
 #define HFP_OP_AGENT_HELLO "agent-hello"   /* the agent at login: the daemon checks it, logs it */
 #define HFP_OP_UNLOCK    "unlock"     /* the agent only, for the locked console user: wait for a
                                        * matching finger, reply with "password" to type */
+#define HFP_OP_SETTINGS_GET "settings-get" /* anyone: their own switches + the system ones */
+#define HFP_OP_SETTINGS_SET "settings-set" /* own switches; system ones: admin + password */
+#define HFP_OP_AUTOFILL  "autofill"   /* the agent only, screen unlocked, the user's switch on:
+                                       * wait for a matching finger, reply "password" */
+#define HFP_OP_WAKE      "wake"       /* the agent only: wait for any touch (dark display) */
+#define HFP_OP_PROMPT_HELLO  "prompt-hello"   /* the GUI's prompt app, in the console session */
+#define HFP_OP_PROMPT_ANSWER "prompt-answer"  /* it: HFP_ANSWER_* for request "gen" */
 #define HFP_OP_AUTHORIZE "authorize"  /* root only (the authorization plugin): prompt on screen,
                                        * match an administrator's finger, reply "user" + "password"
                                        * for macOS to verify (builtin:authenticate) */
@@ -132,6 +153,17 @@
 #define HFP_EV_PROGRESS    "progress"
 #define HFP_EV_RETRY       "retry"
 #define HFP_EV_CALIBRATING "calibrating"
+/* to the prompt app (admin requests): show / update / close its window */
+#define HFP_EV_PROMPT_SHOW   "prompt-show"    /* "gen", "app", "right", "client", "message" */
+#define HFP_EV_PROMPT_UPDATE "prompt-update"  /* "gen", "message" */
+#define HFP_EV_PROMPT_CLOSE  "prompt-close"   /* "gen" */
+
+/* settings (switches in the pane) */
+#define HFP_SET_UNLOCK       "unlock"         /* per user: fingerprint on the lock screen */
+#define HFP_SET_AUTOFILL     "autofill"       /* per user: password prompts of autofill */
+#define HFP_SET_LOCK_MESSAGE "lock-message"   /* system: the lock-screen message */
+#define HFP_SET_SUDO         "sudo"           /* system: pam_hfp in sudo_local */
+#define HFP_SET_ADMIN        "admin-dialogs"  /* system: the authorization plugin's rights */
 
 /* errors */
 #define HFP_ERR_BAD_REQUEST       "bad-request"
@@ -152,6 +184,8 @@
 #define HFP_ERR_NOT_LOCKED        "not-locked"        /* unlock: not the locked console user */
 #define HFP_ERR_NOT_ADMIN         "not-admin"
 #define HFP_ERR_NO_CONSOLE        "no-console"        /* authorize: nobody at an unlocked console */
+#define HFP_ERR_DISABLED          "disabled"          /* that switch is off */
+#define HFP_ERR_USER_CANCELLED    "user-cancelled"    /* authorize: Cancel in the prompt app */
 
 /* why the password is required (Touch ID's rules) */
 #define HFP_REASON_RESTART  "restart"    /* not since this startup */

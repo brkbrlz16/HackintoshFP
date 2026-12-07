@@ -31,7 +31,12 @@
 #include "hfpd_secret.h"
 #include "hfpd_peer.h"
 #include "hfpd_prompt.h"
+#include "hfp_settings.h"
 #include <grp.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/wait.h>
 #include <membership.h>
 #include "fp_usb.h"
 #include "fp_enroll.h"
@@ -71,7 +76,7 @@ static volatile time_t  g_sleep_at;
 /* "going to sleep" expires on its own (by the wall clock), in case a wake event is missed */
 #define SLEEPING() (g_sleeping && time(NULL) - g_sleep_at < 60)
 
-enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE };
+enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE, OP_AUTOFILL, OP_WAKE };
 
 #define AUTH_TIMEOUT   20      /* admin dialogs: then the normal password dialog */
 #define AUTH_TRIES     3       /* wrong fingers allowed there */
@@ -89,10 +94,14 @@ typedef struct op {
     char              right[256], client[1024];   /* authorize */
     int64_t           client_pid;
     hfp_prompt       *prompt;
+    xpc_connection_t  prompt_conn;   /* the GUI's prompt app showing this request, if any */
+    volatile int      user_cancel;   /* the prompt app's Cancel (not "Use Password") */
     unsigned          gen;
 } op;
 
 static op *g_busy;                            /* main queue */
+static xpc_connection_t g_prompt_conn;        /* main queue: the GUI's prompt app, if running */
+extern char **environ;
 static unsigned g_op_gen;                     /* main queue */
 
 /* a fingerprint unlock just happened: that unlock is not a password use */
@@ -146,6 +155,128 @@ static int user_is_admin(uid_t uid)
     if (!g || mbr_uid_to_uuid(uid, uu) != 0 || mbr_gid_to_uuid(g->gr_gid, gu) != 0)
         return 0;
     return mbr_check_membership(uu, gu, &member) == 0 && member;
+}
+
+/* ------------------------------------------------------------ settings */
+
+static void user_settings_path(uid_t uid, char *out, size_t cap)
+{
+    char d[400];
+    snprintf(d, sizeof(d), "%s/%u", HFP_USERS_DIR, (unsigned)uid);
+    mkdir(d, 0700);
+    snprintf(out, cap, "%s/%s", d, HFP_USER_SETTINGS);
+}
+
+static int user_setting(uid_t uid, const char *key, int def)
+{
+    char p[512];
+    user_settings_path(uid, p, sizeof(p));
+    return hfp_settings_bool(p, key, def);
+}
+
+static int sudo_enabled(void)
+{
+    FILE *f = fopen("/etc/pam.d/sudo_local", "r");
+    char line[512];
+    int on = 0;
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
+        const char *p = line + strspn(line, " \t");
+        if (*p != '#' && strstr(p, "pam_hfp.so")) on = 1;
+    }
+    fclose(f);
+    return on;
+}
+
+static int admin_enabled(void)
+{
+    DIR *d = opendir(HFP_SUPPORT_DIR "/authdb");
+    struct dirent *e;
+    int on = 0;
+    if (!d)
+        return 0;
+    while (!on && (e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        on = n > 6 && !strcmp(e->d_name + n - 6, ".plist");
+    }
+    closedir(d);
+    return on;
+}
+
+/* ------------------------------------------------------------ lock-screen message */
+
+#define LM_NORMAL "\xF0\x9F\xAB\x86 Touch the fingerprint reader to unlock"
+#define LM_PASSWORD "\xF0\x9F\xAB\x86 Your password is required to turn on fingerprint unlock"
+#define LM_MISS "\xF0\x9F\xAB\x86 Not recognised. Try again."
+
+static char   g_lm_last[256];    /* main queue: what we last wrote ("" = none of ours) */
+static time_t g_lm_miss_until;
+
+static int lm_ours(const char *t)
+{
+    return !strcmp(t, LM_NORMAL) || !strcmp(t, LM_PASSWORD) || !strcmp(t, LM_MISS);
+}
+
+/* The person's own message from before we took over (NULL when there was none). */
+static const char *lm_original(void)
+{
+    static char saved[300];
+    if (hfp_settings_get(HFP_SETTINGS_FILE, "lock-message-saved", saved, sizeof(saved)) == 0 &&
+        saved[0] == '1' && saved[1])
+        return saved + 1;
+    return NULL;
+}
+
+static void lm_write(const char *text)
+{
+    if (!strcmp(g_lm_last, text ? text : ""))
+        return;
+    if (hfp_lw_text_set(text) == 0)
+        snprintf(g_lm_last, sizeof(g_lm_last), "%s", text ? text : "");
+    else
+        logf_("could not set the lock-screen message");
+}
+
+/* Keep the message in step with Touch ID's rules. Main queue, every second. */
+static void lm_update(void)
+{
+    if (!hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0))
+        return;
+    const char *want = LM_PASSWORD;
+    uid_t u = g_console.uid;
+    if (u != HFP_NO_CONSOLE_USER) {
+        struct passwd *pw = getpwuid(u);
+        hfp_finger f[1];
+        int ready = pw && hfp_store_list(u, f, 1) > 0 && user_setting(u, HFP_SET_UNLOCK, 1) &&
+                    hfp_secret_exists(pw->pw_name);
+        int ok = ready && policy_state(u) == HFP_POL_OK;
+        /* this user can't unlock by fingerprint at all: their own message (if any) instead */
+        want = !ready ? lm_original() : ok ? (time(NULL) < g_lm_miss_until ? LM_MISS : LM_NORMAL)
+                                           : LM_PASSWORD;
+    }
+    lm_write(want);
+}
+
+static void lm_enable(int on)
+{
+    char cur[256] = "";
+    if (on) {
+        if (hfp_lw_text_get(cur, sizeof(cur)) != 0) cur[0] = 0;
+        if (!lm_ours(cur)) {          /* keep the person's own message to put it back later */
+            char saved[300];
+            snprintf(saved, sizeof(saved), "%c%s", cur[0] ? '1' : '0', cur);
+            hfp_settings_set(HFP_SETTINGS_FILE, "lock-message-saved", saved);
+        }
+        hfp_settings_set(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, "1");
+        g_lm_last[0] = 1;             /* force a write */
+        g_lm_last[1] = 0;
+        lm_update();
+    } else {
+        hfp_settings_set(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, "0");
+        hfp_lw_text_set(lm_original());
+        g_lm_last[0] = 0;
+    }
 }
 
 /* ------------------------------------------------------------ replies */
@@ -319,18 +450,28 @@ static void ev_cb(void *ctx, const hfp_event *e)
 {
     op *o = ctx;
     send_event(o->conn, e);
-    if (o->prompt && !strcmp(e->ev, HFP_EV_RETRY)) {
+    if ((o->prompt || o->prompt_conn) && !strcmp(e->ev, HFP_EV_RETRY)) {
         char msg[400];
-        snprintf(msg, sizeof(msg), "Not recognised - try again (%d of %d).\n\nOr choose Use Password.",
-                 e->stage + 1, e->stages);
-        hfp_prompt_update(o->prompt, msg);
+        snprintf(msg, sizeof(msg), "Not recognised. Try again (%d of %d).", e->stage + 1, e->stages);
+        if (o->prompt_conn) {
+            xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+            xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_PROMPT_UPDATE);
+            xpc_dictionary_set_int64(m, HFP_KEY_GEN, o->gen);
+            xpc_dictionary_set_string(m, HFP_KEY_MESSAGE, msg);
+            xpc_connection_send_message(o->prompt_conn, m);
+            xpc_release(m);
+        } else {
+            char full[480];
+            snprintf(full, sizeof(full), "%s\n\nOr choose Use Password.", msg);
+            hfp_prompt_update(o->prompt, full);
+        }
     }
 }
 
 static int fail_cb(void *ctx)
 {
     op *o = ctx;
-    if (o->kind != OP_VERIFY && o->kind != OP_UNLOCK)
+    if (o->kind != OP_VERIFY && o->kind != OP_UNLOCK && o->kind != OP_AUTOFILL)
         return 0;
     pthread_mutex_lock(&g_policy_lock);
     int st = hfp_policy_failed(&g_policy, o->uid, now_s());
@@ -343,6 +484,14 @@ static void op_free(op *o)
 {
     if (o->prompt)
         hfp_prompt_close(o->prompt);
+    if (o->prompt_conn) {
+        xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_PROMPT_CLOSE);
+        xpc_dictionary_set_int64(m, HFP_KEY_GEN, o->gen);
+        xpc_connection_send_message(o->prompt_conn, m);
+        xpc_release(m);
+        xpc_release(o->prompt_conn);
+    }
     xpc_release(o->conn);
     xpc_release(o->req);
     free(o);
@@ -352,8 +501,10 @@ static void op_free(op *o)
 static void release_password(op *o)
 {
     hfp_console cs = hfp_console_get();
-    if (cs.uid != o->uid || !cs.locked) {
-        reply_error(o->conn, o->req, HFP_ERR_NOT_LOCKED, "the screen is no longer locked for this user");
+    int autofill = o->kind == OP_AUTOFILL;
+    if (cs.uid != o->uid || (autofill ? cs.locked : !cs.locked)) {
+        reply_error(o->conn, o->req, HFP_ERR_NOT_LOCKED, autofill ? "the screen is locked now"
+                    : "the screen is no longer locked for this user");
         return;
     }
     int missing = 0;
@@ -369,16 +520,19 @@ static void release_password(op *o)
                     "the stored password no longer works - run: hfpctl password set");
         return;
     }
-    pthread_mutex_lock(&g_misc_lock);
-    g_finger_unlock_uid = o->uid;
-    g_finger_unlock_at = time(NULL);
-    pthread_mutex_unlock(&g_misc_lock);
+    if (!autofill) {
+        pthread_mutex_lock(&g_misc_lock);
+        g_finger_unlock_uid = o->uid;
+        g_finger_unlock_at = time(NULL);
+        pthread_mutex_unlock(&g_misc_lock);
+    }
     xpc_object_t rep = reply_new(o->req);
     xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, true);
     xpc_dictionary_set_string(rep, HFP_KEY_PASSWORD, pw);
     hfp_secret_free(pw);
     reply_send(o->conn, rep);
-    logf_("unlock: fingerprint matched for %s - password released to the agent", o->user);
+    logf_("%s: fingerprint matched for %s - password released to the agent",
+          autofill ? "autofill" : "unlock", o->user);
 }
 
 /* authorize: an administrator's finger matched - their password, for macOS to verify */
@@ -446,7 +600,16 @@ static void reply_match(op *o, const hfp_cand *m, int score)
 static void run_op(op *o)
 {
     int r = 0;
-    if (o->kind == OP_ENROLL) {
+    if (o->kind == OP_WAKE) {
+        g_engine.press_quiet_ms = 30000;
+        r = hfp_engine_wait_touch(&g_engine, o->timeout, NULL, NULL);
+        if (r == 0) {
+            reply_send(o->conn, reply_new(o->req));
+            logf_("wake: touch on a dark display");
+        } else {
+            reply_error(o->conn, o->req, engine_err_code(r), "no touch");
+        }
+    } else if (o->kind == OP_ENROLL) {
         fp_tmpl t;
         r = hfp_engine_enroll(&g_engine, o->presses, &t, ev_cb, o);
         if (r == 0) {
@@ -471,7 +634,7 @@ static void run_op(op *o)
         int n = 0;
         uid_t users[64];
         int nu = 0;
-        if (o->kind == OP_VERIFY || o->kind == OP_UNLOCK) { users[0] = o->uid; nu = 1; }
+        if (o->kind == OP_VERIFY || o->kind == OP_UNLOCK || o->kind == OP_AUTOFILL) { users[0] = o->uid; nu = 1; }
         else nu = hfp_store_users(users, 64);
         for (int u = 0; u < nu; u++) {
             if ((o->kind == OP_IDENTIFY || o->kind == OP_AUTHORIZE) &&
@@ -501,6 +664,8 @@ static void run_op(op *o)
             int match = -1, score = 0;
             /* the lock screen can wait a long time: don't recalibrate every few seconds */
             g_engine.press_quiet_ms = o->kind == OP_UNLOCK ? 30000 : 5000;
+            if (o->kind == OP_UNLOCK)
+                o->tries = 1;
             r = hfp_engine_verify(&g_engine, cands, n, o->timeout, o->tries, ev_cb,
                                   fail_cb, o, &match, &score);
             if (r == 0 && match >= 0) {
@@ -511,7 +676,7 @@ static void run_op(op *o)
                 hfp_policy_matched(&g_policy, m->uid);
                 policy_save_locked();
                 pthread_mutex_unlock(&g_policy_lock);
-                if (o->kind == OP_UNLOCK)
+                if (o->kind == OP_UNLOCK || o->kind == OP_AUTOFILL)
                     release_password(o);
                 else if (o->kind == OP_AUTHORIZE)
                     release_admin_password(o, m->uid);
@@ -524,12 +689,18 @@ static void run_op(op *o)
                 xpc_object_t rep = reply_new(o->req);
                 xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, false);
                 reply_send(o->conn, rep);
-                logf_("%s: no match", o->kind == OP_UNLOCK ? "unlock" :
+                if (o->kind == OP_UNLOCK)
+                    dispatch_async(q_main, ^{ g_lm_miss_until = time(NULL) + 4; lm_update(); });
+                logf_("%s: no match", o->kind == OP_UNLOCK ? "unlock" : o->kind == OP_AUTOFILL ? "autofill" :
                                      o->kind == OP_VERIFY ? "verify" : "identify");
             } else if (r == HFP_E_STOPPED) {
                 reply_pw_required(o->conn, o->req, policy_state(o->uid));
                 logf_("%s: too many attempts for %s - password required",
-                      o->kind == OP_UNLOCK ? "unlock" : "verify", o->user);
+                      o->kind == OP_UNLOCK ? "unlock" : o->kind == OP_AUTOFILL ? "autofill" : "verify",
+                      o->user);
+            } else if (r == HFP_E_CANCELLED && o->kind == OP_AUTHORIZE && o->user_cancel) {
+                reply_error(o->conn, o->req, HFP_ERR_USER_CANCELLED, "cancelled");
+                logf_("authorize: cancelled by the person");
             } else {
                 reply_error(o->conn, o->req, engine_err_code(r), "%s",
                             g_engine.err[0] ? g_engine.err : "no finger read");
@@ -824,6 +995,10 @@ static void do_unlock(xpc_connection_t c, xpc_object_t req)
         reply_error(c, req, HFP_ERR_NOT_LOCKED, "the screen is not locked for uid %u", (unsigned)euid);
         return;
     }
+    if (!user_setting(euid, HFP_SET_UNLOCK, 1)) {
+        reply_error(c, req, HFP_ERR_DISABLED, "fingerprint unlock is switched off");
+        return;
+    }
     struct passwd *pw = getpwuid(euid);
     if (!pw || !hfp_secret_exists(pw->pw_name)) {
         reply_error(c, req, HFP_ERR_NO_PASSWORD, "no stored password - run: hfpctl password set");
@@ -929,17 +1104,273 @@ static void do_authorize(xpc_connection_t c, xpc_object_t req)
     snprintf(msg, sizeof(msg), "Touch the fingerprint reader to approve.\n\n%s%s%s\n\nOr choose Use Password.",
              app, app[0] ? " - " : "", right && *right ? right : "administrator access");
     unsigned gen = g_op_gen + 1;               /* start_op gives the op this number */
-    o->prompt = hfp_prompt_show("Fingerprint", msg, "Use Password", o->timeout,
-                                on_prompt_button, (void *)(uintptr_t)gen);
+    /* the GUI's panel, when the person at the screen runs it (fast user switching: the last
+     * session to say hello owns g_prompt_conn, so check it's this console's) */
+    if (g_prompt_conn && xpc_connection_get_euid(g_prompt_conn) == hfp_console_get().uid) {
+        o->prompt_conn = xpc_retain(g_prompt_conn);
+        xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_PROMPT_SHOW);
+        xpc_dictionary_set_int64(m, HFP_KEY_GEN, gen);
+        xpc_dictionary_set_string(m, HFP_KEY_APP, app[0] ? app : "An app");
+        xpc_dictionary_set_string(m, HFP_KEY_RIGHT, right ? right : "");
+        xpc_dictionary_set_string(m, HFP_KEY_CLIENT, client ? client : "");
+        xpc_dictionary_set_int64(m, HFP_KEY_TIMEOUT, o->timeout);
+        xpc_connection_send_message(o->prompt_conn, m);
+        xpc_release(m);
+    } else {
+        o->prompt = hfp_prompt_show("Fingerprint", msg, "Use Password", o->timeout,
+                                    on_prompt_button, (void *)(uintptr_t)gen);
+    }
     o->conn = xpc_retain(c);
     o->req = xpc_retain(req);
     start_op(o);
+}
+
+
+/* ------------------------------------------- settings, autofill, wake, prompt app */
+
+static void do_settings_get(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t uid; char name[64];
+    if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
+        return;
+    xpc_object_t r = reply_new(req);
+    hfp_finger f[HFP_FINGERS_MAX];
+    int nf = hfp_store_list(uid, f, HFP_FINGERS_MAX);
+    xpc_dictionary_set_bool(r, HFP_SET_UNLOCK, user_setting(uid, HFP_SET_UNLOCK, 1) != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_AUTOFILL, user_setting(uid, HFP_SET_AUTOFILL, 0) != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_LOCK_MESSAGE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0) != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_SUDO, sudo_enabled() != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_ADMIN, admin_enabled() != 0);
+    xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, hfp_secret_exists(name) != 0);
+    xpc_dictionary_set_bool(r, HFP_KEY_IS_ADMIN, user_is_admin(uid) != 0);
+    xpc_dictionary_set_int64(r, HFP_KEY_FINGER_COUNT, nf > 0 ? nf : 0);
+    int st = policy_state(uid);
+    xpc_dictionary_set_bool(r, HFP_KEY_PW_REQUIRED, st != HFP_POL_OK);
+    if (st != HFP_POL_OK)
+        xpc_dictionary_set_string(r, HFP_KEY_REASON, hfp_policy_reason(st));
+    xpc_dictionary_set_bool(r, HFP_KEY_DEVICE, g_device_ok == 1);
+    xpc_dictionary_set_bool(r, HFP_KEY_PAIRED, g_paired == 1);
+    xpc_dictionary_set_string(r, HFP_KEY_VERSION, HFP_VERSION);
+    reply_send(c, r);
+}
+
+/* Run one of our root scripts (sudo / admin-dialog switches) off the main queue and reply. */
+static void run_script(xpc_connection_t c, xpc_object_t req, const char *script, const char *arg,
+                       const char *user, const char *what)
+{
+    char path[300], sudo_user[96];
+    snprintf(path, sizeof(path), "%s/bin/%s", HFP_HOME, script);
+    snprintf(sudo_user, sizeof(sudo_user), "SUDO_USER=%s", user);
+    char *argv[] = { path, (char *)arg, NULL };
+    char *envp[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", sudo_user, NULL };
+    pid_t pid = 0;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    if (posix_spawn(&pid, path, &fa, NULL, argv, envp) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        reply_error(c, req, HFP_ERR_FAILED, "could not run %s", script);
+        return;
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    xpc_retain(c); xpc_retain(req);
+    char *whatc = strdup(what);
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) { }
+        int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        dispatch_async(q_main, ^{
+            if (ok) {
+                logf_("%s: done", whatc);
+                reply_send(c, reply_new(req));
+            } else {
+                logf_("%s: the script failed (status %d) - see the lines above", whatc, status);
+                reply_error(c, req, HFP_ERR_FAILED, "%s did not complete - see %s/hfpd.log", whatc, HFP_LOG_DIR);
+            }
+            xpc_release(c); xpc_release(req);
+            free(whatc);
+        });
+    });
+}
+
+static void do_settings_set(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t uid; char name[64];
+    if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
+        return;
+    const char *key = xpc_dictionary_get_string(req, HFP_KEY_SETTING);
+    int on = xpc_dictionary_get_bool(req, HFP_KEY_VALUE);
+    if (!key) { reply_error(c, req, HFP_ERR_BAD_REQUEST, "which setting?"); return; }
+
+    if (!strcmp(key, HFP_SET_UNLOCK) || !strcmp(key, HFP_SET_AUTOFILL)) {
+        if (on && !hfp_secret_exists(name)) {
+            reply_error(c, req, HFP_ERR_NO_PASSWORD, "store your login password first");
+            return;
+        }
+        char p[512];
+        user_settings_path(uid, p, sizeof(p));
+        if (hfp_settings_set(p, key, on ? "1" : "0") != 0) {
+            reply_error(c, req, HFP_ERR_STORAGE, "could not save the setting");
+            return;
+        }
+        logf_("%s: %s %s", name, key, on ? "on" : "off");
+        reply_send(c, reply_new(req));
+        return;
+    }
+
+    /* system-wide switches: an administrator, with their password (root needs neither) */
+    int is_lm = !strcmp(key, HFP_SET_LOCK_MESSAGE), is_sudo = !strcmp(key, HFP_SET_SUDO),
+        is_admin = !strcmp(key, HFP_SET_ADMIN);
+    if (!is_lm && !is_sudo && !is_admin) {
+        reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown setting '%s'", key);
+        return;
+    }
+    if (xpc_connection_get_euid(c) != 0) {
+        if (!user_is_admin(uid)) {
+            reply_error(c, req, HFP_ERR_NOT_ADMIN, "only an administrator can change this");
+            return;
+        }
+        if (check_password_req(c, req, uid, name, key) != 0)
+            return;
+    }
+    if (is_lm) {
+        lm_enable(on);
+        logf_("lock-screen message %s (by %s)", on ? "on" : "off", name);
+        reply_send(c, reply_new(req));
+    } else if (is_sudo) {
+        run_script(c, req, "hfp-sudo", on ? "enable" : "disable", name, on ? "sudo: enable" : "sudo: disable");
+    } else {
+        run_script(c, req, "hfp-admin", on ? "enable" : "disable", name,
+                   on ? "admin dialogs: enable" : "admin dialogs: disable");
+    }
+}
+
+/* The agent, for the console user with the screen unlocked: autofill's password prompt. */
+static void do_autofill(xpc_connection_t c, xpc_object_t req)
+{
+    char why[300] = "";
+    uid_t euid = 0; pid_t pid = 0;
+    if (!hfp_peer_is_agent(c, &euid, &pid, why, sizeof(why))) {
+        reply_error(c, req, HFP_ERR_PERMISSION, "%s", why);
+        return;
+    }
+    hfp_console cs = hfp_console_get();
+    if (cs.uid != euid || cs.locked) {
+        reply_error(c, req, HFP_ERR_NOT_LOCKED, "not the console user with the screen unlocked");
+        return;
+    }
+    if (!user_setting(euid, HFP_SET_AUTOFILL, 0)) {
+        reply_error(c, req, HFP_ERR_DISABLED, "fingerprint for autofill is switched off");
+        return;
+    }
+    struct passwd *pw = getpwuid(euid);
+    if (!pw || !hfp_secret_exists(pw->pw_name)) {
+        reply_error(c, req, HFP_ERR_NO_PASSWORD, "no stored password");
+        return;
+    }
+    int st = policy_state(euid);
+    if (st != HFP_POL_OK) { reply_pw_required(c, req, st); return; }
+    if (g_busy || SLEEPING()) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
+    op *o = calloc(1, sizeof(*o));
+    if (!o) { reply_error(c, req, HFP_ERR_FAILED, "out of memory"); return; }
+    o->kind = OP_AUTOFILL;
+    o->uid = euid;
+    snprintf(o->user, sizeof(o->user), "%s", pw->pw_name);
+    o->timeout = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TIMEOUT), 3, HFP_TIMEOUT_MAX, 30);
+    o->tries = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TRIES), 1, HFP_TRIES_MAX, 3);
+    o->conn = xpc_retain(c);
+    o->req = xpc_retain(req);
+    logf_("autofill: waiting for %s's finger (prompt of pid %lld)", o->user,
+          (long long)xpc_dictionary_get_int64(req, HFP_KEY_CLIENT_PID));
+    start_op(o);
+}
+
+/* The agent, display dark and screen not locked: any touch wakes it. */
+static void do_wake(xpc_connection_t c, xpc_object_t req)
+{
+    char why[300] = "";
+    uid_t euid = 0; pid_t pid = 0;
+    if (!hfp_peer_is_agent(c, &euid, &pid, why, sizeof(why))) {
+        reply_error(c, req, HFP_ERR_PERMISSION, "%s", why);
+        return;
+    }
+    if (hfp_console_get().uid != euid) {
+        reply_error(c, req, HFP_ERR_NOT_LOCKED, "not the console user");
+        return;
+    }
+    if (g_busy || SLEEPING()) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
+    op *o = calloc(1, sizeof(*o));
+    if (!o) { reply_error(c, req, HFP_ERR_FAILED, "out of memory"); return; }
+    o->kind = OP_WAKE;
+    o->uid = euid;
+    o->timeout = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TIMEOUT), 3, HFP_TIMEOUT_MAX, 60);
+    o->conn = xpc_retain(c);
+    o->req = xpc_retain(req);
+    start_op(o);
+}
+
+/* The GUI's prompt app: shows admin requests in a proper window. It never sees a password;
+ * the worst it could do is press "Use Password", which falls back to macOS's own dialog. */
+static void do_prompt_hello(xpc_connection_t c, xpc_object_t req)
+{
+    uid_t euid = xpc_connection_get_euid(c);
+    if (euid != hfp_console_get().uid) {
+        reply_error(c, req, HFP_ERR_PERMISSION, "only the console user's prompt app");
+        return;
+    }
+    if (g_prompt_conn) xpc_release(g_prompt_conn);
+    g_prompt_conn = xpc_retain(c);
+    logf_("prompt app connected (uid %u)", (unsigned)euid);
+    reply_send(c, reply_new(req));
+}
+
+static void do_prompt_answer(xpc_connection_t c, xpc_object_t req)
+{
+    unsigned gen = (unsigned)xpc_dictionary_get_int64(req, HFP_KEY_GEN);
+    const char *a = xpc_dictionary_get_string(req, HFP_KEY_ANSWER);
+    if (c == g_prompt_conn && g_busy && g_busy->kind == OP_AUTHORIZE && g_busy->gen == gen && a) {
+        if (!strcmp(a, HFP_ANSWER_CANCEL)) {
+            g_busy->user_cancel = 1;            /* the whole request, like Cancel in macOS's dialog */
+            g_engine.cancel = 1;
+        } else if (!strcmp(a, HFP_ANSWER_USE_PASSWORD)) {
+            g_engine.cancel = 1;
+            logf_("authorize: 'Use Password' chosen");
+        }
+    }
+    reply_send(c, reply_new(req));
+}
+
+static void handle(xpc_connection_t c, xpc_object_t req);
+
+/* A wake wait only exists while nothing else wants the reader: a real request stops it and is
+ * handled once the reader is free (a few hundred milliseconds). */
+static int preempt_wake(xpc_connection_t c, xpc_object_t req, const char *opn, int depth)
+{
+    static const char *sensor_ops[] = { HFP_OP_ENROLL, HFP_OP_VERIFY, HFP_OP_IDENTIFY, HFP_OP_REPAIR,
+                                        HFP_OP_UNLOCK, HFP_OP_AUTHORIZE, HFP_OP_AUTOFILL, NULL };
+    if (!g_busy || g_busy->kind != OP_WAKE)
+        return 0;
+    int wants = 0;
+    for (int i = 0; sensor_ops[i]; i++) wants |= !strcmp(opn, sensor_ops[i]);
+    if (!wants || depth > 20)
+        return 0;
+    g_engine.cancel = 1;
+    xpc_retain(c); xpc_retain(req);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), q_main, ^{
+        if (!preempt_wake(c, req, opn, depth + 1))
+            handle(c, req);
+        xpc_release(c); xpc_release(req);
+    });
+    return 1;
 }
 
 static void handle(xpc_connection_t c, xpc_object_t req)
 {
     const char *opn = xpc_dictionary_get_string(req, HFP_KEY_OP);
     if (!opn) { reply_error(c, req, HFP_ERR_BAD_REQUEST, "no op"); return; }
+    if (preempt_wake(c, req, opn, 0))
+        return;
     if (!strcmp(opn, HFP_OP_STATUS))        do_status(c, req);
     else if (!strcmp(opn, HFP_OP_LIST))     do_list(c, req);
     else if (!strcmp(opn, HFP_OP_ENROLL))   do_sensor_op(c, req, OP_ENROLL);
@@ -956,11 +1387,22 @@ static void handle(xpc_connection_t c, xpc_object_t req)
     else if (!strcmp(opn, HFP_OP_AGENT_HELLO)) do_agent_hello(c, req);
     else if (!strcmp(opn, HFP_OP_UNLOCK))   do_unlock(c, req);
     else if (!strcmp(opn, HFP_OP_AUTHORIZE)) do_authorize(c, req);
+    else if (!strcmp(opn, HFP_OP_SETTINGS_GET)) do_settings_get(c, req);
+    else if (!strcmp(opn, HFP_OP_SETTINGS_SET)) do_settings_set(c, req);
+    else if (!strcmp(opn, HFP_OP_AUTOFILL)) do_autofill(c, req);
+    else if (!strcmp(opn, HFP_OP_WAKE))     do_wake(c, req);
+    else if (!strcmp(opn, HFP_OP_PROMPT_HELLO))  do_prompt_hello(c, req);
+    else if (!strcmp(opn, HFP_OP_PROMPT_ANSWER)) do_prompt_answer(c, req);
     else reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown op '%s'", opn);
 }
 
 static void peer_gone(xpc_connection_t c)
 {
+    if (c == g_prompt_conn) {
+        xpc_release(g_prompt_conn);
+        g_prompt_conn = NULL;
+        logf_("prompt app disconnected");
+    }
     if (g_busy && g_busy->conn == c)
         g_engine.cancel = 1;                 /* nobody is waiting for the result */
 }
@@ -971,6 +1413,7 @@ static void console_poll(void)
 {
     hfp_console now = hfp_console_get();
     hfp_console was = g_console;
+    lm_update();
     if (now.uid == was.uid && now.locked == was.locked)
         return;
     g_console = now;

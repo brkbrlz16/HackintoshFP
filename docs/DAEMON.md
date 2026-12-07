@@ -87,6 +87,58 @@ checked against your account before it's stored and before every use. With
 SIP disabled (common on Hackintoshes), anything running as root could read
 it; but root can already do anything on the Mac.
 
+### Dark display
+
+A touch also wakes a display that has gone fully dark. If the screen locked
+when the display slept, the same touch wakes it and unlocks (the password goes
+in as above). If it isn't locked yet, the touch just wakes the display, as a
+key press would.
+
+### Lock-screen message (optional)
+
+```sh
+sudo hfpctl set lock-message on     # or the switch in the Fingerprint & Password pane
+```
+Uses macOS's own **Show message when locked** text to say what the reader will
+do, following Touch ID's rules:
+
+- 🫆 Touch the fingerprint reader to unlock
+- 🫆 Your password is required to turn on fingerprint unlock (after a restart,
+  48 hours or 5 misses, and at the login window)
+- 🫆 Not recognised. Try again. (for a few seconds after a miss, with the alert
+  sound)
+
+Your own message is kept and comes back when you turn this off (or uninstall).
+It's also shown while fingerprint unlock isn't set up for the user at the
+screen. Whether the text changes while the lock screen is already showing is up
+to macOS; it's always right the next time the lock screen appears.
+
+## Autofill password prompts (optional)
+
+```sh
+hfpctl set autofill on              # needs a stored password (hfpctl password set)
+```
+When Safari or Passwords asks for your login password before filling a saved
+password, a matching finger types it into that prompt and presses Return
+(3 tries; then type the password). Only macOS's own prompt windows are filled:
+a password field in a process under `/System` that's on the allow list
+(`coreautha` built in). Every keystroke first checks the same field still has
+focus. If your prompt isn't filled, the agent log shows a line like
+`autofill: password field of /System/... (not on the allow list)`; that name
+can be added, one per line, to `/usr/local/hack-touchid/autofill-allow`
+(root-owned, `sudo` to edit). The admin dialog and the lock screen are never
+filled this way; they have their own paths.
+
+## Switches
+
+```sh
+hfpctl settings                              # everything at a glance
+hfpctl set unlock on|off                     # yours: lock screen
+hfpctl set autofill on|off                   # yours: autofill prompts
+hfpctl set lock-message|sudo|admin-dialogs on|off   # whole Mac: asks an administrator's password
+```
+The Fingerprint & Password pane (HackintoshFPGUI) uses the same switches.
+
 ## Admin dialogs
 
 ```sh
@@ -95,7 +147,8 @@ hfp-admin status
 sudo hfp-admin disable         # macOS's original rules back, exactly
 ```
 Approving needs an **administrator** with enrolled fingers **and** a stored
-password (`hfpctl password set`). A small notice asks you to touch the reader;
+password (`hfpctl password set`). A small notice asks you to touch the reader
+(with HackintoshFPGUI installed, a proper Touch ID-style panel instead);
 **Use Password**, 3 wrong fingers or 20 seconds without a touch bring up the
 normal password dialog. Your password always works: the plugin can only
 approve or step aside, never block.

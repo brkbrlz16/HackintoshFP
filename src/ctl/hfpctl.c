@@ -119,7 +119,8 @@ static void usage(void)
 {
     fprintf(stderr,
         "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
-        "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n");
+        "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n"
+        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs on|off\n");
 }
 
 int main(int argc, char **argv)
@@ -185,6 +186,21 @@ int main(int argc, char **argv)
         }
     } else if (!strcmp(cmd, "repair")) {
         xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_REPAIR);
+    } else if (!strcmp(cmd, "settings")) {
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_SETTINGS_GET);
+    } else if (!strcmp(cmd, "set") && argi + 1 < argc &&
+               (!strcmp(argv[argi + 1], "on") || !strcmp(argv[argi + 1], "off"))) {
+        const char *name = argv[argi];
+        int sys = !strcmp(name, HFP_SET_LOCK_MESSAGE) || !strcmp(name, HFP_SET_SUDO) ||
+                  !strcmp(name, HFP_SET_ADMIN);
+        if (!sys && strcmp(name, HFP_SET_UNLOCK) && strcmp(name, HFP_SET_AUTOFILL)) {
+            usage();
+            return 2;
+        }
+        xpc_dictionary_set_string(m, HFP_KEY_OP, HFP_OP_SETTINGS_SET);
+        xpc_dictionary_set_string(m, HFP_KEY_SETTING, name);
+        xpc_dictionary_set_bool(m, HFP_KEY_VALUE, !strcmp(argv[argi + 1], "on"));
+        needs_pw = sys && geteuid() != 0;     /* system-wide: an administrator's password */
     } else {
         usage();
         return 2;
@@ -257,6 +273,21 @@ int main(int argc, char **argv)
             printf("No match.\n");
             rc = 1;
         }
+    } else if (!strcmp(cmd, "settings")) {
+        static const struct { const char *key, *label; } rows[] = {
+            { HFP_SET_UNLOCK,       "unlock (lock screen)       " },
+            { HFP_SET_AUTOFILL,     "autofill password prompts  " },
+            { HFP_SET_ADMIN,        "administrator requests     " },
+            { HFP_SET_SUDO,         "sudo in Terminal           " },
+            { HFP_SET_LOCK_MESSAGE, "lock-screen message        " },
+        };
+        for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+            printf("%s: %s\n", rows[i].label, xpc_dictionary_get_bool(r, rows[i].key) ? "on" : "off");
+        printf("fingers enrolled           : %lld\n", (long long)xpc_dictionary_get_int64(r, HFP_KEY_FINGER_COUNT));
+        printf("stored password            : %s\n", xpc_dictionary_get_bool(r, HFP_KEY_PW_STORED) ? "yes" : "no");
+        printf("administrator              : %s\n", xpc_dictionary_get_bool(r, HFP_KEY_IS_ADMIN) ? "yes" : "no");
+    } else if (!strcmp(cmd, "set")) {
+        printf("%s is %s.\n", argv[argc - 2], argv[argc - 1]);
     } else if (!strcmp(cmd, "repair")) {
         printf(xpc_dictionary_get_bool(r, HFP_KEY_REPAIRED) ? "Re-paired the reader to macOS.\n"
                                                              : "The reader was already paired to macOS.\n");

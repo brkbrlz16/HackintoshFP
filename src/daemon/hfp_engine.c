@@ -391,3 +391,15 @@ int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int trie
     }
     return HFP_E_NO_MATCH;
 }
+
+int hfp_engine_wait_touch(hfp_engine *e, int timeout_s, hfp_event_fn ev, void *ctx)
+{
+    uint8_t gray[FP_IMG_PX];
+    if (timeout_s <= 0) timeout_s = HFP_TIMEOUT_DEFAULT;
+    int r = hfp_engine_begin(e);
+    if (r)
+        return r;
+    r = capture(e, gray, timeout_s * 1000, ev, ctx);
+    memset(gray, 0, sizeof(gray));
+    return r;
+}

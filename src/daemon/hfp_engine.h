@@ -89,6 +89,9 @@ int  hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int tri
                        hfp_event_fn ev, hfp_fail_fn fail, void *ctx,
                        int *match, int *score);
 
+/* Wait for any touch (no matching): to wake a dark display. HFP_E_* */
+int  hfp_engine_wait_touch(hfp_engine *e, int timeout_s, hfp_event_fn ev, void *ctx);
+
 /* Key file helpers (atomic, 0600). 0 ok. */
 int  hfp_key_load(const char *path, uint8_t key[32]);
 int  hfp_key_save(const char *path, const uint8_t key[32]);

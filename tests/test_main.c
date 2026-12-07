@@ -20,6 +20,7 @@
 #include "hfp_store.h"
 #include "hfp_policy.h"
 #include "hfp_engine.h"
+#include "hfp_settings.h"
 #include "hfp-protocol.h"
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1217,11 +1218,34 @@ static void test_lift_reading(void)
     CHECK(!fp_fdt_lift_reading_ok(&empty, raw));
 }
 
+
+static void test_settings(void)
+{
+    char p[300], v[64];
+    make_tmp();
+    snprintf(p, sizeof(p), "%s/settings", g_tmp);
+    unlink(p);
+    CHECK(hfp_settings_get(p, "unlock", v, sizeof(v)) != 0);
+    CHECK(hfp_settings_bool(p, "unlock", 1) == 1 && hfp_settings_bool(p, "autofill", 0) == 0);
+    CHECK(hfp_settings_set(p, "autofill", "1") == 0);
+    CHECK(hfp_settings_set(p, "lock-message-saved", "Hello = world, ü 🫆") == 0);
+    CHECK(hfp_settings_bool(p, "autofill", 0) == 1);
+    CHECK(hfp_settings_get(p, "lock-message-saved", v, sizeof(v)) == 0 && !strcmp(v, "Hello = world, ü 🫆"));
+    CHECK(hfp_settings_set(p, "autofill", "0") == 0 && hfp_settings_bool(p, "autofill", 1) == 0);
+    CHECK(hfp_settings_set(p, "autofill", NULL) == 0 && hfp_settings_get(p, "autofill", v, sizeof(v)) != 0);
+    CHECK(hfp_settings_get(p, "lock-message-saved", v, sizeof(v)) == 0);       /* others kept */
+    CHECK(hfp_settings_set(p, "Bad Key", "1") != 0 && hfp_settings_set(p, "a", "two\nlines") != 0);
+    struct stat sb;
+    CHECK(stat(p, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+    unlink(p);
+}
+
 int main(void)
 {
     test_no_hang_with_finger_on();
     test_lift_reading();
     test_store();
+    test_settings();
     test_policy();
     test_engine();
     test_tmpl_learned();

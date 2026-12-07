@@ -11,6 +11,18 @@ SUPPORT="/Library/Application Support/HackintoshFP"
 CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
 [ "$CONSOLE_UID" != 0 ] && launchctl bootout "gui/$CONSOLE_UID/org.hackintoshfp.agent" 2>/dev/null
 launchctl bootout system/org.hackintoshfp.hfpd 2>/dev/null
+# lock-screen message: give the person's own text back (or none)
+if grep -q '^lock-message=1' "$HOME_DIR/settings" 2>/dev/null; then
+  LW=/Library/Preferences/com.apple.loginwindow
+  saved="$(sed -n 's/^lock-message-saved=//p' "$HOME_DIR/settings" | head -1)"
+  if [ "${saved:0:1}" = 1 ] && [ -n "${saved:1}" ]; then
+    defaults write "$LW" LoginwindowText -string "${saved:1}"
+  else
+    defaults delete "$LW" LoginwindowText 2>/dev/null || true
+  fi
+  sed -i '' 's/^lock-message=1/lock-message=0/' "$HOME_DIR/settings" 2>/dev/null || true
+fi
+# the GUI's prompt app, if installed, falls back by itself; the daemon goes now
 rm -f /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist /Library/LaunchAgents/org.hackintoshfp.agent.plist
 rm -rf /Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
 rm -f /usr/local/bin/hfpctl /usr/local/bin/hfp-sudo /usr/local/bin/hfp-admin
@@ -18,7 +30,7 @@ rm -f /usr/local/bin/hfpctl /usr/local/bin/hfp-sudo /usr/local/bin/hfp-admin
 while security delete-generic-password -s org.hackintoshfp.password /Library/Keychains/System.keychain >/dev/null 2>&1; do :; done
 if [ "${1:-}" = "--purge" ]; then
   "$HOME_DIR/bin/hfp-sign" remove 2>/dev/null || true
-  rm -rf "$HOME_DIR/users" "$HOME_DIR/policy.bin" "$SUPPORT"
+  rm -rf "$HOME_DIR/users" "$HOME_DIR/policy.bin" "$HOME_DIR/settings" "$SUPPORT"
 fi
 rm -rf "$HOME_DIR/bin" "$HOME_DIR/lib" "$HOME_DIR/HFPAgent.app"
 pkgutil --forget org.hackintoshfp.daemon >/dev/null 2>&1 || true

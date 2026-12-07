@@ -10,6 +10,15 @@
  * locked console user, and only after a match. The agent then types the password into
  * Apple's own lock screen, presses Return, and wipes its copy.
  *
+ * 0.13 additions (HackintoshFP):
+ *  - a touch on a dark display wakes it while the screen is not locked ("wake"); when it is
+ *    locked, the unlock request already wakes it and types the password;
+ *  - the alert sound when a finger is not recognised;
+ *  - autofill: when the person's switch is on and macOS shows its own password prompt for
+ *    AutoFill (a secure text field owned by an allow-listed process under /System), a matching
+ *    finger types the login password into that field. Every keystroke first checks that the
+ *    same field still has focus.
+ *
  * Needs Accessibility permission (System Settings -> Privacy & Security -> Accessibility).
  * Log: ~/Library/Logs/HackintoshFP-agent.log (never contains the password).
  */
@@ -21,18 +30,27 @@
 #include <pwd.h>
 #include <time.h>
 #include <unistd.h>
+#include <libproc.h>
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>          /* Text Input Sources + UCKeyTranslate: real key codes */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <xpc/xpc.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <AudioToolbox/AudioToolbox.h>
 
 #include "hfp-protocol.h"
 
 #define MAX_NO_MATCH   5      /* wrong fingers per lock before giving up (password still works) */
 #define MAX_TYPED_FAIL 2      /* typed but still locked: stop, to avoid repeated wrong-password attempts */
 #define WAIT_SECONDS   60     /* one unlock request; renewed while the screen stays locked */
+#define AUTOFILL_WAIT  30     /* one autofill request: seconds for the finger */
+#define AUTOFILL_TRIES 3
+#define ALLOW_FILE     HFP_HOME "/autofill-allow"   /* root-owned: more prompt processes, one name per line */
+
+/* How type_password knows the keystrokes still go where they should. */
+enum { TARGET_LOCK, TARGET_FIELD, TARGET_TEST };
 
 #define KEY_RETURN    36
 #define KEY_SHIFT     56
@@ -53,8 +71,18 @@ static unsigned lock_gen;     /* increments on every lock / unlock */
 static int typed_fail;        /* typed the password but the screen stayed locked */
 static int test_mode;         /* --type-test: type a sample into the focused app, no Return */
 
+/* wake + autofill (also only on q) */
+static int wake_in_flight;
+static int autofill_on;       /* the person's switch, refreshed from hfpd */
+static int af_in_flight;
+static AXUIElementRef af_field;   /* the prompt field we asked about (retained) */
+static pid_t af_pid;
+static AXUIElementRef af_done;    /* field already handled (matched, missed or refused): skip */
+static time_t af_backoff_until;
+
 static void start_unlock (void);
 static int screen_locked_now (void);
+static int field_still_focused (AXUIElementRef field, pid_t pid);
 
 static void __attribute__ ((format (printf, 1, 2)))
 logf_ (const char *fmt, ...)
@@ -91,6 +119,23 @@ post_key (CGEventSourceRef src, CGKeyCode code, CGEventFlags flags)
       CFRelease (ev);
       usleep (12000);
     }
+}
+
+/* Wake the display the way a person's key press would. */
+static void
+declare_user_activity (void)
+{
+  IOPMAssertionID id = 0;
+
+  if (IOPMAssertionDeclareUserActivity (CFSTR ("HackintoshFP fingerprint"), kIOPMUserActiveLocal, &id)
+      == kIOReturnSuccess && id)
+    IOPMAssertionRelease (id);
+}
+
+static void
+alert_sound (void)
+{
+  AudioServicesPlayAlertSound (kSystemSoundID_UserPreferredAlert);
 }
 
 /* ---- key map: character -> (virtual key code, Shift/Option) for a keyboard layout ---- */
@@ -197,9 +242,10 @@ post_char (CGEventSourceRef src, const RkKeyMap *m, const UniChar *u, unsigned l
     }
 }
 
-/* Type pw (UTF-8) into the lock screen field and press Return. Runs on q. */
-static void
-type_password (const char *pw)
+/* Type pw (UTF-8) into the lock screen field (or the autofill prompt's field) and press Return.
+ * Runs on q. Returns 1 when Return was sent. */
+static int
+type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid)
 {
   CFStringRef s;
   CFIndex len, i;
@@ -211,18 +257,18 @@ type_password (const char *pw)
   int waited, was_asleep, unmapped = 0, aborted = 0;
 
   if (!map)
-    return;
+    return 0;
   if (!AXIsProcessTrusted ())
     {
       logf_ ("cannot type: Accessibility permission missing for %s", HFP_AGENT_PATH);
       free (map);
-      return;
+      return 0;
     }
   s = CFStringCreateWithCString (NULL, pw, kCFStringEncodingUTF8);
   if (!s)
     {
       free (map);
-      return;
+      return 0;
     }
   len = CFStringGetLength (s);
   units = calloc ((size_t) len + 1, sizeof *units);
@@ -230,7 +276,7 @@ type_password (const char *pw)
     {
       CFRelease (s);
       free (map);
-      return;
+      return 0;
     }
   CFStringGetCharacters (s, CFRangeMake (0, len), units);
   CFRelease (s);
@@ -271,25 +317,38 @@ type_password (const char *pw)
 
   src = CGEventSourceCreate (kCGEventSourceStatePrivate);
 
-  /* Wake the display and let the password field appear (it fades in on Tahoe). */
-  was_asleep = CGDisplayIsAsleep (CGMainDisplayID ()) ? 1 : 0;
-  post_key (src, KEY_SHIFT, 0);
-  for (waited = 0; CGDisplayIsAsleep (CGMainDisplayID ()) && waited < 4000; waited += 100)
-    usleep (100000);
-  usleep (was_asleep ? 1500000 : 800000);
+  if (target == TARGET_LOCK)
+    {
+      /* Wake the display (even when it went fully dark) and let the password field appear
+       * (it fades in on Tahoe). */
+      was_asleep = CGDisplayIsAsleep (CGMainDisplayID ()) ? 1 : 0;
+      declare_user_activity ();
+      post_key (src, KEY_SHIFT, 0);
+      for (waited = 0; CGDisplayIsAsleep (CGMainDisplayID ()) && waited < 4000; waited += 100)
+        usleep (100000);
+      usleep (was_asleep ? 1500000 : 800000);
+    }
+  else
+    {
+      (void) was_asleep;
+      (void) waited;
+    }
 
-  /* From here on, every step first checks that the screen is STILL locked: if the user
-   * unlocked meanwhile, the keystrokes (and the password, and Return) would go into whatever
-   * app has focus. Test mode types into a normal app on purpose and skips the check. */
-#define STILL_LOCKED() (test_mode || screen_locked_now ())
+  /* From here on, every step first checks that the keystrokes still go where they should:
+   * the lock screen still locked, or the same autofill field still focused. Otherwise the
+   * password (and Return) would go into whatever app has focus. Test mode types into a normal
+   * app on purpose and skips the check. */
+#define STILL_LOCKED() (target == TARGET_TEST || \
+                        (target == TARGET_LOCK ? screen_locked_now () \
+                                               : field_still_focused (field, field_pid)))
   if (!STILL_LOCKED ())
     {
       aborted = 1;
       goto done;
     }
 
-  /* Clear anything already in the lock screen field (not in test mode). */
-  if (!test_mode)
+  /* Clear anything already in the field (not in test mode). */
+  if (target != TARGET_TEST)
     for (i = 0; i < 32; i++)
       post_key (src, KEY_BACKSPACE, 0);
   usleep (100000);
@@ -313,7 +372,7 @@ type_password (const char *pw)
   usleep (100000);
   if (!STILL_LOCKED ())
     aborted = 1;
-  else if (!test_mode)
+  else if (target != TARGET_TEST)
     post_key (src, KEY_RETURN, 0);
 #undef STILL_LOCKED
 
@@ -337,10 +396,13 @@ done:
       });
     }
   if (aborted)
-    logf_ ("screen was unlocked while typing - stopped (no Return sent)");
+    logf_ (target == TARGET_LOCK ? "screen was unlocked while typing - stopped (no Return sent)"
+                                 : "the prompt lost focus while typing - stopped (no Return sent)");
   else
-    logf_ ("typed the password into the lock screen (%ld characters, %d without a key on this layout)",
-           (long) len, unmapped);
+    logf_ ("typed the password into %s (%ld characters, %d without a key on this layout)",
+           target == TARGET_LOCK ? "the lock screen" : target == TARGET_FIELD ? "the autofill prompt"
+                                 : "the test app", (long) len, unmapped);
+  return !aborted && target != TARGET_TEST;
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -391,7 +453,7 @@ handle_reply (xpc_object_t reply, unsigned gen)
 
           if (copy)
             {
-              type_password (copy);
+              type_password (copy, TARGET_LOCK, NULL, 0);
               memset_s (copy, strlen (copy), 0, strlen (copy));
               free (copy);
             }
@@ -413,6 +475,7 @@ handle_reply (xpc_object_t reply, unsigned gen)
           });
           return;
         }
+      alert_sound ();
       if (++no_match >= MAX_NO_MATCH)
         {
           logf_ ("%d fingers did not match - waiting for the password this time", no_match);
@@ -489,6 +552,8 @@ set_locked (int now_locked)
     start_unlock ();
   else if (in_flight)
     send_cancel ();
+  if (locked && af_in_flight)
+    send_cancel ();
 }
 
 static void
@@ -514,6 +579,324 @@ screen_locked_now (void)
       CFRelease (d);
     }
   return is_locked;
+}
+
+
+/* ------------------------------------------------------------------------------------------ */
+/* wake: a touch on a dark display (screen not locked)                                         */
+
+static int
+display_asleep (void)
+{
+  return CGDisplayIsAsleep (CGMainDisplayID ()) ? 1 : 0;
+}
+
+static void
+start_wake (void)
+{
+  xpc_object_t msg;
+
+  if (wake_in_flight || af_in_flight || locked || in_flight)
+    return;
+  wake_in_flight = 1;
+  msg = xpc_dictionary_create (NULL, NULL, 0);
+  xpc_dictionary_set_string (msg, HFP_KEY_OP, HFP_OP_WAKE);
+  xpc_dictionary_set_int64 (msg, HFP_KEY_TIMEOUT, WAIT_SECONDS);
+  xpc_connection_send_message_with_reply (conn, msg, q, ^(xpc_object_t reply) {
+    wake_in_flight = 0;
+    if (xpc_get_type (reply) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool (reply, HFP_KEY_OK)
+        && !locked && display_asleep ())
+      {
+        CGEventSourceRef src = CGEventSourceCreate (kCGEventSourceStatePrivate);
+        int waited;
+
+        logf_ ("touch on a dark display - waking it");
+        declare_user_activity ();
+        for (waited = 0; display_asleep () && waited < 600; waited += 100)
+          usleep (100000);
+        if (display_asleep () && src)
+          post_key (src, KEY_SHIFT, 0);      /* a lone Shift does nothing in any app */
+        if (src)
+          CFRelease (src);
+      }
+  });
+  xpc_release (msg);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* autofill: macOS's own password prompt                                                       */
+
+static CFStringRef
+ax_string (AXUIElementRef el, CFStringRef attr)
+{
+  CFTypeRef v = NULL;
+
+  if (AXUIElementCopyAttributeValue (el, attr, &v) != kAXErrorSuccess || !v)
+    return NULL;
+  if (CFGetTypeID (v) != CFStringGetTypeID ())
+    {
+      CFRelease (v);
+      return NULL;
+    }
+  return (CFStringRef) v;
+}
+
+static AXUIElementRef
+focused_element (pid_t *pid)
+{
+  static AXUIElementRef sys;
+  CFTypeRef v = NULL;
+
+  if (!sys)
+    {
+      sys = AXUIElementCreateSystemWide ();
+      if (!sys)
+        return NULL;
+      AXUIElementSetMessagingTimeout (sys, 0.3f);
+    }
+  if (AXUIElementCopyAttributeValue (sys, kAXFocusedUIElementAttribute, &v) != kAXErrorSuccess || !v)
+    return NULL;
+  if (CFGetTypeID (v) != AXUIElementGetTypeID ())
+    {
+      CFRelease (v);
+      return NULL;
+    }
+  if (AXUIElementGetPid ((AXUIElementRef) v, pid) != kAXErrorSuccess)
+    {
+      CFRelease (v);
+      return NULL;
+    }
+  return (AXUIElementRef) v;
+}
+
+static int
+is_secure_field (AXUIElementRef el)
+{
+  CFStringRef sub = ax_string (el, kAXSubroleAttribute);
+  int yes = sub && CFStringCompare (sub, kAXSecureTextFieldSubrole, 0) == kCFCompareEqualTo;
+
+  if (sub)
+    CFRelease (sub);
+  return yes;
+}
+
+static int
+field_still_focused (AXUIElementRef field, pid_t pid)
+{
+  pid_t now = 0;
+  AXUIElementRef el = focused_element (&now);
+  int same = el && field && now == pid && CFEqual (el, field);
+
+  if (el)
+    CFRelease (el);
+  return same && !screen_locked_now ();
+}
+
+/* Which processes may get the password: built in, plus names in the root-owned ALLOW_FILE. */
+static int
+allowed_prompt_process (const char *name)
+{
+  static const char *builtin[] = { "coreautha", NULL };
+  static const char *never[] = { "SecurityAgent", "loginwindow", NULL };
+  char line[128];
+  FILE *f;
+  int i, ok = 0;
+
+  for (i = 0; never[i]; i++)
+    if (!strcmp (name, never[i]))
+      return 0;       /* admin dialogs and the lock screen have their own, stricter paths */
+  for (i = 0; builtin[i]; i++)
+    if (!strcmp (name, builtin[i]))
+      return 1;
+  f = fopen (ALLOW_FILE, "r");
+  if (!f)
+    return 0;
+  while (!ok && fgets (line, sizeof line, f))
+    {
+      line[strcspn (line, "\r\n")] = 0;
+      ok = line[0] && line[0] != '#' && !strcmp (line, name);
+    }
+  fclose (f);
+  return ok;
+}
+
+static void
+af_clear (void)
+{
+  if (af_field)
+    CFRelease (af_field);
+  af_field = NULL;
+  af_pid = 0;
+}
+
+static void
+af_mark_done (AXUIElementRef field)
+{
+  if (af_done)
+    CFRelease (af_done);
+  af_done = field ? (AXUIElementRef) CFRetain (field) : NULL;
+}
+
+static void
+start_autofill (AXUIElementRef field, pid_t pid, const char *pname)
+{
+  xpc_object_t msg;
+
+  if (af_in_flight)
+    return;
+  if (wake_in_flight)
+    send_cancel ();   /* hfpd hands the reader to this request anyway */
+  af_in_flight = 1;
+  af_field = (AXUIElementRef) CFRetain (field);
+  af_pid = pid;
+  logf_ ("autofill: password prompt of %s (pid %d) - waiting for a finger", pname, (int) pid);
+  msg = xpc_dictionary_create (NULL, NULL, 0);
+  xpc_dictionary_set_string (msg, HFP_KEY_OP, HFP_OP_AUTOFILL);
+  xpc_dictionary_set_int64 (msg, HFP_KEY_TIMEOUT, AUTOFILL_WAIT);
+  xpc_dictionary_set_int64 (msg, HFP_KEY_TRIES, AUTOFILL_TRIES);
+  xpc_dictionary_set_int64 (msg, HFP_KEY_CLIENT_PID, pid);
+  xpc_connection_send_message_with_reply (conn, msg, q, ^(xpc_object_t reply) {
+    AXUIElementRef f = af_field;
+    pid_t fp = af_pid;
+    const char *err;
+
+    af_in_flight = 0;
+    af_field = NULL;
+    af_pid = 0;
+    if (xpc_get_type (reply) != XPC_TYPE_DICTIONARY)
+      {
+        if (f) CFRelease (f);
+        return;
+      }
+    if (xpc_dictionary_get_bool (reply, HFP_KEY_OK))
+      {
+        const char *pw = xpc_dictionary_get_string (reply, HFP_KEY_PASSWORD);
+
+        af_mark_done (f);
+        if (xpc_dictionary_get_bool (reply, HFP_KEY_MATCHED) && pw)
+          {
+            char *copy = strdup (pw);
+
+            if (copy)
+              {
+                if (field_still_focused (f, fp))
+                  type_password (copy, TARGET_FIELD, f, fp);
+                else
+                  logf_ ("autofill: the prompt closed before the finger matched - nothing typed");
+                memset_s (copy, strlen (copy), 0, strlen (copy));
+                free (copy);
+              }
+          }
+        else
+          {
+            alert_sound ();
+            logf_ ("autofill: finger not recognised - use the password this time");
+          }
+      }
+    else
+      {
+        err = xpc_dictionary_get_string (reply, HFP_KEY_ERROR);
+        if (!err)
+          err = "?";
+        if (!strcmp (err, HFP_ERR_DISABLED))
+          autofill_on = 0;
+        else if (!strcmp (err, HFP_ERR_BUSY))
+          af_backoff_until = time (NULL) + 2;        /* try again shortly, same field */
+        else if (!strcmp (err, HFP_ERR_TIMEOUT) || !strcmp (err, HFP_ERR_CANCELLED))
+          af_mark_done (f);                           /* the person did not touch: leave it */
+        else
+          {
+            af_mark_done (f);
+            logf_ ("autofill: not by fingerprint this time: %s (%s)",
+                   xpc_dictionary_get_string (reply, HFP_KEY_MESSAGE) ?: "", err);
+          }
+      }
+    if (f)
+      CFRelease (f);
+  });
+  xpc_release (msg);
+}
+
+static void
+refresh_settings (void)
+{
+  xpc_object_t msg = xpc_dictionary_create (NULL, NULL, 0);
+
+  xpc_dictionary_set_string (msg, HFP_KEY_OP, HFP_OP_SETTINGS_GET);
+  xpc_connection_send_message_with_reply (conn, msg, q, ^(xpc_object_t reply) {
+    if (xpc_get_type (reply) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool (reply, HFP_KEY_OK))
+      {
+        int on = xpc_dictionary_get_bool (reply, HFP_SET_AUTOFILL) ? 1 : 0;
+
+        if (on != autofill_on)
+          logf_ ("fingerprint for autofill is %s", on ? "on" : "off");
+        autofill_on = on;
+      }
+  });
+  xpc_release (msg);
+}
+
+/* Every 0.4 s on q, while the screen is not locked. */
+static void
+tick (void)
+{
+  static unsigned n;
+  static AXUIElementRef last_seen;   /* only to log a new candidate once */
+  pid_t pid = 0;
+  AXUIElementRef el;
+  char path[PROC_PIDPATHINFO_MAXSIZE], *name;
+
+  if (++n % 40 == 1)
+    refresh_settings ();                /* every ~16 s: the pane may have flipped the switch */
+  if (locked)
+    return;
+
+  /* dark display: wait for a touch (unless a prompt is being handled) */
+  if (n % 3 == 0)
+    {
+      if (display_asleep ())
+        start_wake ();
+      else if (wake_in_flight && !af_in_flight && !in_flight)
+        send_cancel ();                 /* woke by itself: free the reader */
+    }
+
+  if (!autofill_on || !AXIsProcessTrusted ())
+    return;
+  el = focused_element (&pid);
+  if (af_in_flight)
+    {
+      /* the prompt went away (or focus moved): stop waiting for the finger */
+      if (!el || !af_field || pid != af_pid || !CFEqual (el, af_field))
+        send_cancel ();
+      if (el)
+        CFRelease (el);
+      return;
+    }
+  if (!el)
+    return;
+  if (!is_secure_field (el) || (af_done && CFEqual (el, af_done)) || time (NULL) < af_backoff_until ||
+      proc_pidpath (pid, path, sizeof path) <= 0)
+    {
+      CFRelease (el);
+      return;
+    }
+  name = strrchr (path, '/');
+  name = name ? name + 1 : path;
+  if (strncmp (path, "/System/", 8) != 0 || !allowed_prompt_process (name))
+    {
+      if (!strncmp (path, "/System/", 8) && (!last_seen || !CFEqual (el, last_seen)))
+        {
+          /* discovery: a password field of macOS itself we do not fill (yet) */
+          logf_ ("autofill: password field of %s (not on the allow list - not filled)", path);
+          if (last_seen)
+            CFRelease (last_seen);
+          last_seen = (AXUIElementRef) CFRetain (el);
+        }
+      CFRelease (el);
+      return;
+    }
+  start_autofill (el, pid, name);
+  CFRelease (el);
 }
 
 static void
@@ -566,7 +949,7 @@ main (int argc, char **argv)
       q = dispatch_queue_create ("org.hackintoshfp.agent.test", DISPATCH_QUEUE_SERIAL);
       dispatch_async (q, ^{
         sleep (5);
-        type_password (sample);
+        type_password (sample, TARGET_TEST, NULL, 0);
         printf ("done - does TextEdit show exactly the expected text?\n");
         exit (0);
       });
@@ -601,6 +984,9 @@ main (int argc, char **argv)
         dispatch_after (dispatch_time (DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), q, ^{
           say_hello ();
           in_flight = 0;
+          wake_in_flight = 0;
+          af_in_flight = 0;
+          af_clear ();
           if (locked && !gave_up)
             start_unlock ();
         });
@@ -622,6 +1008,14 @@ main (int argc, char **argv)
     int initially = screen_locked_now ();
 
     dispatch_async (q, ^{ set_locked (initially); });
+  }
+  {
+    dispatch_source_t t = dispatch_source_create (DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+
+    dispatch_source_set_timer (t, dispatch_time (DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                               400 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler (t, ^{ tick (); });
+    dispatch_resume (t);
   }
   CFRunLoopRun ();
   return 0;

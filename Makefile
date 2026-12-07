@@ -19,14 +19,14 @@ BUILD := build
 CORE_SRC := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c
 PROBE_SRC := $(CORE_SRC) src/fp_usb.c src/fpprobe.c
 PAIR_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_usb.c src/fppair.c
-TEST_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c tests/mock_dev.c tests/fake_sigfm.c tests/test_main.c
+TEST_SRC := $(CORE_SRC) src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c src/daemon/hfp_settings.c tests/mock_dev.c tests/fake_sigfm.c tests/test_main.c
 
 # fpmatch: C glue + SIGFM C++ (OpenCV 4)
 MATCH_C := src/fp_proto.c src/fp_tls.c src/fp_img.c src/fp_base.c src/fp_capture.c src/fp_tmpl.c src/fp_enroll.c src/fp_usb.c src/fpmatch.c
 MATCH_OBJ := $(MATCH_C:src/%.c=$(BUILD)/%.o)
 
 # hfpd: the daemon (macOS: XPC, IOKit, PAM checkpw) + SIGFM
-DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/fp_usb.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c src/daemon/hfpd_sys.c src/daemon/hfpd_secret.c src/daemon/hfpd_peer.c src/daemon/hfpd_prompt.c src/daemon/hfpd.c
+DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/fp_usb.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c src/daemon/hfp_settings.c src/daemon/hfpd_sys.c src/daemon/hfpd_secret.c src/daemon/hfpd_peer.c src/daemon/hfpd_prompt.c src/daemon/hfpd.c
 DAEMON_OBJ := $(DAEMON_C:src/%.c=$(BUILD)/%.o)
 
 HEADERS := $(wildcard src/*.h src/sigfm/*.h src/daemon/*.h tests/*.h)
@@ -134,7 +134,7 @@ $(BUILD)/hfp-pamcheck: src/tools/hfp-pamcheck.c | $(BUILD)
 
 # Lock-screen agent: system frameworks only (signed with the hardened runtime in the package)
 $(BUILD)/hfp-agent: src/agent/hfp-agent.c $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/agent/hfp-agent.c -framework ApplicationServices -framework Carbon -framework CoreFoundation
+	$(CC) $(CFLAGS) -Isrc/daemon -o $@ src/agent/hfp-agent.c -framework ApplicationServices -framework Carbon -framework CoreFoundation -framework IOKit -framework AudioToolbox
 
 # Authorization plugin (loaded into authorizationhost): system frameworks only
 $(BUILD)/HackintoshFP.so: src/authplugin/hfp-authplugin.c $(HEADERS) | $(BUILD)

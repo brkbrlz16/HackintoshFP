@@ -29,6 +29,11 @@ uid_t   hfp_autologin_uid(void);
 /* 1 if password is user's current login password (PAM "checkpw"). */
 int     hfp_check_password(const char *user, const char *password);
 
+/* The lock-screen / login-window message (Lock Screen > "Show message when locked"):
+ * get: 0 and the text when one is set; set: NULL removes it. */
+int     hfp_lw_text_get(char *out, size_t cap);
+int     hfp_lw_text_set(const char *text);
+
 /* Seconds since the epoch at which this boot started (kern.boottime). */
 int64_t hfp_boot_time(void);
 

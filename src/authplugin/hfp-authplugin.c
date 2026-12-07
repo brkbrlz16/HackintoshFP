@@ -20,8 +20,9 @@
  *                changes any real right.
  *
  * RULES FOR THIS FILE: it runs inside authorizationhost. The result is ALWAYS Allow or Deny,
- * never UserCanceled or Undefined (either one aborts the whole k-of-n rule, so the password
- * fallback would not run). System libraries only. No allocation-heavy work, no UI.
+ * never Undefined, and UserCanceled ONLY when the person pressed Cancel in the GUI's prompt
+ * panel (hfpd says "user-cancelled"): that aborts the whole k-of-n rule on purpose, exactly
+ * like Cancel in macOS's password dialog. Anything else must leave the password fallback. System libraries only. No allocation-heavy work, no UI.
  */
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -184,6 +185,12 @@ run_fingerprint (Mechanism *m)
   if (!reply)
     {
       os_log (hfp_log, "%{public}s: no answer from hfpd - falling back to the password", r ?: "?");
+    }
+  else if (!xpc_dictionary_get_bool (reply, HFP_KEY_OK) &&
+           !strcmp (xpc_dictionary_get_string (reply, HFP_KEY_ERROR) ?: "", HFP_ERR_USER_CANCELLED))
+    {
+      os_log (hfp_log, "%{public}s: cancelled in the prompt panel", r ?: "?");
+      result = kAuthorizationResultUserCanceled;
     }
   else if (!xpc_dictionary_get_bool (reply, HFP_KEY_OK))
     {

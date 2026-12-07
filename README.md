@@ -12,8 +12,9 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 1b. `fppair`: macOS's own pairing key, TLS session, image capture, finger detection | done |
 | 2. `fpmatch` enroll + match (SIGFM/OpenCV 4): calibration, two-round enrollment, learning | done (0.11 retunes the cut-offs) |
 | 3. `hfpd` background service + `hfpctl` + fingerprint for `sudo` (see `docs/DAEMON.md`) | done |
-| 4. Lock screen and admin dialogs | **this build** |
-| 5. Settings pane (separate repo) and its installer | later |
+| 4. Lock screen and admin dialogs | done |
+| 4b. Switches for the pane, lock-screen message, wake on a dark display, autofill prompts, Touch ID-style admin panel support (0.13) | **this build** |
+| 5. Fingerprint & Password pane + admin panel: the **HackintoshFPGUI** repo, its own installer | **this build** |
 
 ## The reader
 
