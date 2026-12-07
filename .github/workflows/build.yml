@@ -161,7 +161,7 @@ jobs:
           # switches (0.13): per-user ones need a stored password to turn on
           hfpctl settings | tee /tmp/settings.txt
           grep -q '^unlock.*: on' /tmp/settings.txt
-          grep -q '^autofill.*: off' /tmp/settings.txt
+          grep -q '^macOS password prompts.*: off' /tmp/settings.txt
           hfpctl set unlock off
           hfpctl settings | grep -q '^unlock.*: off'
           if hfpctl set autofill on; then
@@ -170,16 +170,41 @@ jobs:
           fi
           hfpctl set unlock off
 
-          # lock-screen message: takes over, then gives the person's own text back
+          # doctor / debug / calibrate (no reader here)
+          hfpctl doctor || true
+          hfpctl doctor | grep -q 'service'
+          hfpctl debug | grep -q 'debug images: off'
+          sudo hfpctl debug on
+          hfpctl debug | grep -q 'debug images: on'
+          sudo hfpctl debug off
+          if hfpctl debug on; then
+            echo "debug on must need sudo"
+            exit 1
+          fi
+          if hfpctl calibrate; then
+            echo "calibrate can't succeed without a reader"
+            exit 1
+          fi
+
+          # lock-screen message: hfpd's own read/write must hit the file macOS reads
           LW=/Library/Preferences/com.apple.loginwindow
+          sudo ./build/hfp-lwtest set "CI check one"
+          test "$(defaults read "$LW" LoginwindowText)" = "CI check one"
           sudo defaults write "$LW" LoginwindowText "CI hello"
+          test "$(./build/hfp-lwtest get)" = "CI hello"
+
+          # switched on: a message set in System Settings meanwhile is kept and comes back
           sudo hfpctl set lock-message on
           sleep 3
           hfpctl settings | grep -q '^lock-screen message.*: on'
-          sudo defaults read "$LW" LoginwindowText || true
+          defaults read "$LW" LoginwindowText || true
+          sudo defaults write "$LW" LoginwindowText "CI changed"
+          sleep 4
           sudo hfpctl set lock-message off
           sleep 1
-          test "$(sudo defaults read "$LW" LoginwindowText)" = "CI hello"
+          defaults read "$LW" LoginwindowText
+          test "$(defaults read "$LW" LoginwindowText)" = "CI changed"
+          grep "lock-screen message" /Library/Logs/HackintoshFP/hfpd.log || true
           sudo defaults delete "$LW" LoginwindowText
 
       - name: Lock-screen agent and admin dialogs (real authd, no reader)
