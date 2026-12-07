@@ -9,6 +9,7 @@
 #include <time.h>
 #include <stdint.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include "hfp_engine.h"
 #include "hfp-protocol.h"
 #include "fp_probe.h"
@@ -16,6 +17,8 @@
 #include "fp_base.h"
 #include "fp_img.h"
 #include "fp_enroll.h"
+
+static void dump_image(hfp_engine *e, const char *tag, const uint8_t *gray, int score);
 
 static long now_ms(void)
 {
@@ -322,6 +325,7 @@ int hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out, hfp_event_fn ev,
         }
         int best = 0;
         int kp = fp_enroll_add_image_ex(out, gray, FP_IMG_W, FP_IMG_H, e->dup_score, &best);
+        dump_image(e, "enroll", gray, kp);
         if (kp == FP_ENROLL_DUPLICATE)
             emit(ev, ctx, HFP_EV_RETRY, got, presses, round, "same spot as before - move your finger a little");
         else if (kp < 0)
@@ -341,6 +345,26 @@ int hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out, hfp_event_fn ev,
         return HFP_E_TIMEOUT;
     }
     return 0;
+}
+
+/* Debugging aid: the processed image as it goes to the matcher. Root-only files. */
+static void dump_image(hfp_engine *e, const char *tag, const uint8_t *gray, int score)
+{
+    if (!e->dump_dir[0])
+        return;
+    char path[400], ts[32];
+    time_t t = time(NULL);
+    strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", localtime(&t));
+    mkdir(e->dump_dir, 0700);
+    snprintf(path, sizeof(path), "%s/%s-%s-%03u-s%d.pgm", e->dump_dir, tag, ts, ++e->dump_seq, score);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); return; }
+    fprintf(f, "P5\n%d %d\n255\n", FP_IMG_W, FP_IMG_H);
+    fwrite(gray, 1, FP_IMG_PX, f);
+    fclose(f);
 }
 
 int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int tries,
@@ -370,6 +394,8 @@ int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int trie
             int s = fp_verify_image(&c[i].t, gray, FP_IMG_W, FP_IMG_H);
             if (s > best) { best = s; bi = i; }
         }
+        dump_image(e, "verify", gray, best);
+        *score = best;                    /* also on a miss: how close it came */
         if (bi >= 0 && best >= e->threshold) {
             int learned = 0;
             if (e->learn_min > 0 && best >= e->learn_min && best < e->dup_score) {

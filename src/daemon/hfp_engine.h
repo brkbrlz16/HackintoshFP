@@ -61,6 +61,8 @@ typedef struct hfp_engine {
     int        repaired;      /* the last session start re-paired the reader */
     volatile int cancel;
     char       err[200];
+    char       dump_dir[200];  /* non-empty: save every captured image there (PGM) for debugging */
+    unsigned   dump_seq;
 } hfp_engine;
 
 typedef struct hfp_cand {

@@ -230,8 +230,22 @@ static const char *lm_original(void)
 
 static void lm_write(const char *text)
 {
-    if (!strcmp(g_lm_last, text ? text : ""))
+    /* compare with what's really there: System Settings may have replaced it meanwhile */
+    char cur[256] = "";
+    if (hfp_lw_text_get(cur, sizeof(cur)) != 0) cur[0] = 0;
+    if (!strcmp(cur, text ? text : "")) {
+        snprintf(g_lm_last, sizeof(g_lm_last), "%s", cur);    /* already right */
         return;
+    }
+    /* the same write at most every 30 s (if macOS reads back something else, don't spin) */
+    static char   last_text[256] = "\x01";
+    static time_t last_at;
+    if (!strcmp(last_text, text ? text : "") && time(NULL) - last_at < 30)
+        return;
+    snprintf(last_text, sizeof(last_text), "%s", text ? text : "");
+    last_at = time(NULL);
+    if (strcmp(cur, g_lm_last) && g_lm_last[0] != 1)
+        logf_("lock-screen message: changed elsewhere to \"%s\" - setting it again", cur);
     if (hfp_lw_text_set(text) == 0) {
         snprintf(g_lm_last, sizeof(g_lm_last), "%s", text ? text : "");
         char check[256] = "";
@@ -606,6 +620,11 @@ static void reply_match(op *o, const hfp_cand *m, int score)
 static void run_op(op *o)
 {
     int r = 0;
+    /* sudo touch /usr/local/hack-touchid/debug-images: keep every image in the log folder */
+    if (access(HFP_HOME "/debug-images", F_OK) == 0)
+        snprintf(g_engine.dump_dir, sizeof(g_engine.dump_dir), "%s/images", HFP_LOG_DIR);
+    else
+        g_engine.dump_dir[0] = 0;
     if (o->kind == OP_WAKE) {
         g_engine.press_quiet_ms = 30000;
         r = hfp_engine_wait_touch(&g_engine, o->timeout, NULL, NULL);
@@ -617,6 +636,7 @@ static void run_op(op *o)
         }
     } else if (o->kind == OP_ENROLL) {
         fp_tmpl t;
+        g_engine.press_quiet_ms = 5000;   /* as the command line had it (not a leftover 30 s) */
         r = hfp_engine_enroll(&g_engine, o->presses, &t, ev_cb, o);
         if (r == 0) {
             int id = 0;
@@ -697,8 +717,9 @@ static void run_op(op *o)
                 reply_send(o->conn, rep);
                 if (o->kind == OP_UNLOCK)
                     dispatch_async(q_main, ^{ g_lm_miss_until = time(NULL) + 4; lm_update(); });
-                logf_("%s: no match", o->kind == OP_UNLOCK ? "unlock" : o->kind == OP_AUTOFILL ? "autofill" :
-                                     o->kind == OP_VERIFY ? "verify" : "identify");
+                logf_("%s: no match (best score %d, needs %d)",
+                      o->kind == OP_UNLOCK ? "unlock" : o->kind == OP_AUTOFILL ? "autofill" :
+                      o->kind == OP_VERIFY ? "verify" : "identify", score, g_engine.threshold);
             } else if (r == HFP_E_STOPPED) {
                 reply_pw_required(o->conn, o->req, policy_state(o->uid));
                 logf_("%s: too many attempts for %s - password required",
