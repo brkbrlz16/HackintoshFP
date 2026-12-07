@@ -147,7 +147,9 @@ jobs:
             exit 1
           fi
 
-          ls -ld /usr/local /usr/local/hack-touchid /usr/local/hack-touchid/lib
+          ls -ld /usr/local /usr/local/hack-touchid /Library/Security/HackintoshFP
+          ls -l /Library/Security/HackintoshFP/pam_hfp.so
+          test -L /usr/local/bin/hfp-uninstall
           { sudo hfp-sudo enable && sudo hfp-sudo disable; } \
             || echo "(real enable refused on this runner - see the owners above)"
 
@@ -227,10 +229,18 @@ jobs:
           sudo security authorizationdb remove "$CIR"
 
           sudo cat /Library/Logs/HackintoshFP/hfpd.log
-          sudo /usr/local/hack-touchid/bin/hfp-uninstall
+          sudo hfp-uninstall --purge
 
           test ! -e /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
           test ! -e "$PLUG"
+          test ! -e /usr/local/hack-touchid
+          test ! -e /Library/Security/HackintoshFP
+          test ! -e /usr/local/bin/hfp-uninstall
+          if grep -q pam_hfp /etc/pam.d/sudo_local 2>/dev/null; then
+            echo "sudo_local still mentions pam_hfp"
+            exit 1
+          fi
+          sudo -n true    # sudo still starts
 
       - name: Verify standalone binaries
         run: |
