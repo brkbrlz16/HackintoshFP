@@ -97,7 +97,8 @@ jobs:
           make daemon
           ./build/hfpd --version
           ./build/hfpctl --version
-          file build/pam_hfp.so
+          ./build/hfp-agent --version
+          file build/pam_hfp.so build/HackintoshFP.so
 
       - name: Check OpenPAM can load the sudo module
         run: |
@@ -133,9 +134,52 @@ jobs:
           ls -ld /usr/local /usr/local/hack-touchid /usr/local/hack-touchid/lib
           { sudo hfp-sudo enable && sudo hfp-sudo disable; } \
             || echo "(real enable refused on this runner - see the owners above)"
+          # stored password: none yet
+          if hfpctl password check; then echo "no password should be stored"; exit 1; fi
+
+      - name: Lock-screen agent and admin dialogs (real authd, no reader)
+        run: |
+          AA=/usr/local/hack-touchid/HFPAgent.app
+          codesign --verify --strict "$AA"
+          codesign -dv "$AA" 2>&1 | grep -q 'flags=.*runtime'
+          codesign -dr - "$AA" 2>&1 | tee /dev/stderr | grep -q 'certificate leaf' \
+            || echo "(agent kept its ad-hoc signature on this runner)"
+          "$AA/Contents/MacOS/hfp-agent" --version
+          CU="$(stat -f %u /dev/console)"
+          [ "$CU" != 0 ] && sudo launchctl print "gui/$CU/org.hackintoshfp.agent" | head -15 || true
+
+          PLUG=/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
+          codesign --verify --strict "$PLUG"
+          hfp-admin status
+          sudo hfp-admin selftest | tee /tmp/selftest.txt
+          grep -q 'selftest: ok' /tmp/selftest.txt
+
+          # a throwaway admin-password right: enable, check the chain falls back, disable
+          CIR=org.hackintoshfp.citest
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0"><dict><key>class</key><string>user</string><key>group</key><string>admin</string>' \
+            '<key>shared</key><false/><key>timeout</key><integer>0</integer>' \
+            '<key>comment</key><string>HackintoshFP CI test right</string></dict></plist>' > /tmp/citest.plist
+          sudo security authorizationdb write "$CIR" < /tmp/citest.plist
+          sudo hfp-admin enable "$CIR"
+          sudo security authorizationdb read "$CIR" | grep -q '<string>org.hackintoshfp.fingerprint</string>'
+          # fingerprint rule -> plugin -> hfpd (no reader, no fingers) -> deny -> original rule ->
+          # no UI allowed -> denied (1). 2 would mean the password fallback is broken.
+          set +e
+          sudo perl -e 'alarm 60; exec @ARGV' /usr/local/hack-touchid/bin/hfp-authcheck "$CIR"
+          rc=$?
+          set -e
+          echo "authcheck exit $rc"; [ "$rc" = 1 ]
+          hfp-admin status | grep -q "on   $CIR"
+          sudo hfp-admin disable
+          if sudo security authorizationdb read "$CIR" | grep -q org.hackintoshfp.fingerprint; then exit 1; fi
+          sudo security authorizationdb remove "$CIR"
+
           sudo cat /Library/Logs/HackintoshFP/hfpd.log
           sudo /usr/local/hack-touchid/bin/hfp-uninstall
           test ! -e /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
+          test ! -e "$PLUG"
 
       - name: Package
         run: |
