@@ -7,6 +7,17 @@
 #include <string.h>
 #include "fp_capture.h"
 #include "fp_img.h"
+#include <time.h>
+
+/* Real elapsed time. Loops count down on timeouts AND stop at a wall-clock
+ * cap, so a sensor that keeps sending events (e.g. a finger resting on it)
+ * can never keep a loop alive forever. */
+static long mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
 
 /* ---- ChicagoHS (type 12) static config table ---- */
 static const uint8_t cfg_type12[224] = {
@@ -210,7 +221,8 @@ static int next_payload(fp_tls *tls, fp_io *io, struct acc *a,
 {
     static uint8_t frame[FP_MAX_FRAME];
     int deadline = tmo_ms > 0 ? tmo_ms : 200;
-    while (deadline > 0) {
+    long hard_end = mono_ms() + deadline + 200;
+    while (deadline > 0 && mono_ms() < hard_end) {
         if (acc_take(a, out, outlen, cap))
             return 1;
         uint16_t flen = 0;
@@ -249,11 +261,12 @@ int fp_capture_image_direct(fp_tls *tls, fp_io *io, uint8_t *img16,
     static uint8_t pl[3 + 0x6C00];
     static const uint8_t im[2] = { 1, 0 };
     int deadline = tmo_ms > 0 ? tmo_ms : 8000;
+    long hard_end = mono_ms() + deadline;
 
     a.len = 0;
     if (fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2) < 0)
         return -1;
-    while (deadline > 0) {
+    while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
         if (r < 0)
@@ -379,15 +392,18 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
 {
     static struct acc a;
     static uint8_t pl[3 + 0x6C00];
+    int disturbed = 0;
     for (int attempt = 0; attempt < 3; attempt++) {
         uint8_t req[14];
         req[0] = 9; req[1] = 1;
         memcpy(&req[2], st->down_base, 12);
         a.len = 0;
+        disturbed = 0;
         if (fp_send_cmd(io, 0x36, req, sizeof(req)) < 0)
             continue;
         int deadline = 1500;
-        while (deadline > 0) {
+        long hard_end = mono_ms() + deadline;
+        while (deadline > 0 && mono_ms() < hard_end) {
             uint16_t plen = sizeof(pl);
             int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
             if (r <= 0) { deadline -= 200; continue; }
@@ -397,11 +413,13 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
                 if (fdt_learn_down(st, &pl[3 + 4]) == 0) { st->base_valid = 1; return 0; }
                 break;
             }
-            if (irq == 2 || irq == 0x200)
-                break;   /* finger on sensor during baseline: retry */
+            if (irq == 2 || irq == 0x200) {
+                disturbed = 1;   /* finger on the sensor during baseline */
+                break;
+            }
         }
     }
-    return -1;
+    return disturbed ? -2 : -1;
 }
 
 int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st)
@@ -436,12 +454,13 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     struct acc *const ap = &fdt_acc;
     static uint8_t pl[3 + 0x6C00];
     int deadline = tmo_ms > 0 ? tmo_ms : 15000;
+    long hard_end = mono_ms() + deadline;
     int rejects = 0;
 
     arm_fdt_down(io, st);
     ap->len = 0;
     int img_req = 0;
-    while (deadline > 0) {
+    while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), 200);
         if (r < 0) return -3;
@@ -483,7 +502,8 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
 {
     static uint8_t pl[3 + 0x6C00];
     int deadline = tmo_ms > 0 ? tmo_ms : 10000;
-    while (deadline > 0) {
+    long hard_end = mono_ms() + deadline;
+    while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, &fdt_acc, pl, &plen, sizeof(pl), 200);
         if (r < 0) return -3;

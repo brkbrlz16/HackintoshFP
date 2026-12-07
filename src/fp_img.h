@@ -29,6 +29,15 @@ void fp_img16_to8(const uint8_t *img16, int w, int h, uint8_t *out8);
 void fp_img_enhance(const uint8_t *in8, uint8_t *out8, int w, int h,
                     float boost, float sigma);
 
+/* The full matcher pipeline (Rockytkg GX_IMGPROC_SIGFM_PARAMS):
+ *   1. baseline: v = 2048 + raw - base (when base16 != NULL), clamp 0..4095
+ *   2. flatfield: v = v - boxmean(v, r=12) + mean, clamp 0..4095
+ *   3. 1%/99% percentile stretch to 0..255
+ *   4. unsharp enhance (boost 0.8, sigma 1.5)
+ * base16 is the no-finger frame (may be NULL). use_flat 0 skips step 2. */
+void fp_img16_to8_sigfm(const uint8_t *img16, const uint8_t *base16,
+                        int w, int h, int use_flat, uint8_t *out8);
+
 /* Write a binary PGM (P5). 0 ok, <0 on error. */
 int fp_write_pgm(const char *path, const uint8_t *gray8, int w, int h);
 

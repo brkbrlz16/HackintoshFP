@@ -180,6 +180,8 @@ static int m_read(void *ctx, uint8_t *buf, size_t cap, int tmo)
 {
     mock_dev *m = ctx;
     (void)tmo;
+    if (m->head == m->tail && m->stream_irq)
+        mock_push_fdt(m, m->stream_irq);     /* a finger resting on the sensor */
     if (m->head == m->tail)
         return 0;
     int n = m->pktlen[m->head];

@@ -33,6 +33,7 @@ typedef struct mock_dev {
     uint8_t  cmd_log[MOCK_MAX_LOG];
     int      ncmds;
     int      writes;
+    uint16_t stream_irq;      /* nonzero: endless FDT events with this IrqStatus */
     uint8_t  img_payload[8192];
     uint16_t img_payload_len;
 

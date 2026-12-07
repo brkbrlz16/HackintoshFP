@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "fp_proto.h"
 #include "fp_wb.h"
 #include "fp_probe.h"
@@ -650,8 +651,83 @@ static void test_wait_finger_up(void)
     CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 1000) == 0);
 }
 
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void test_no_hang_with_finger_on(void)
+{
+    mock_dev m; fp_io io; fp_sensor_state st;
+    static uint8_t img[FP_IMG16_BYTES];
+    uint16_t size = 0;
+    memset(&st, 0, sizeof(st)); st.fdt_delta = 21; st.w = FP_IMG_W; st.h = FP_IMG_H;
+    mock_init(&m); mock_attach(&m, &io);
+    m.stream_irq = 0x2;                       /* finger resting: endless "down" events */
+
+    long t0 = now_ms();
+    CHECK(fp_capture_image_direct(NULL, &io, img, &size, 400) == -2);
+    CHECK(now_ms() - t0 < 2000);              /* returned on time, no hang */
+
+    t0 = now_ms();
+    CHECK(fp_fdt_sample_base(NULL, &io, &st) == -2);   /* reports "finger on sensor" */
+    CHECK(now_ms() - t0 < 8000);
+    CHECK(!st.base_valid);
+
+    t0 = now_ms();
+    CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 400) == -2);
+    CHECK(now_ms() - t0 < 2000);
+}
+
+static void test_sigfm_pipeline(void)
+{
+    static uint8_t base[FP_IMG16_BYTES], frame[FP_IMG16_BYTES];
+    uint8_t out[FP_IMG_PX], noflat[FP_IMG_PX];
+    /* strong fixed background step (500 vs 3500) + ridges of +-100 */
+    for (int r = 0; r < FP_IMG_H; r++)
+        for (int c = 0; c < FP_IMG_W; c++) {
+            int i = r * FP_IMG_W + c;
+            int b = c < FP_IMG_W / 2 ? 500 : 3500;
+            int f = b + ((c / 3) & 1 ? 100 : -100);
+            base[2*i] = (uint8_t)b; base[2*i+1] = (uint8_t)(b >> 8);
+            frame[2*i] = (uint8_t)f; frame[2*i+1] = (uint8_t)(f >> 8);
+        }
+    fp_img16_to8_sigfm(frame, base, FP_IMG_W, FP_IMG_H, 1, out);
+    /* with the baseline removed, both halves keep full ridge contrast */
+    int lmin = 255, lmax = 0, rmin = 255, rmax = 0;
+    for (int r = 8; r < FP_IMG_H - 8; r++)
+        for (int c = 8; c < FP_IMG_W - 8; c++) {
+            int v = out[r * FP_IMG_W + c];
+            if (c < FP_IMG_W / 2) { if (v < lmin) lmin = v; if (v > lmax) lmax = v; }
+            else                  { if (v < rmin) rmin = v; if (v > rmax) rmax = v; }
+        }
+    CHECK(lmax - lmin > 150 && rmax - rmin > 150);
+
+    /* without baseline/flatfield the background step swamps one half */
+    fp_img16_to8_sigfm(frame, NULL, FP_IMG_W, FP_IMG_H, 0, noflat);
+    int lmin2 = 255, lmax2 = 0;
+    for (int r = 8; r < FP_IMG_H - 8; r++)
+        for (int c = 8; c < FP_IMG_W / 2 - 8; c++) {
+            int v = noflat[r * FP_IMG_W + c];
+            if (v < lmin2) lmin2 = v;
+            if (v > lmax2) lmax2 = v;
+        }
+    CHECK(lmax2 - lmin2 < lmax - lmin);
+
+    /* frame identical to the baseline -> uniform (nothing but the offset) */
+    fp_img16_to8_sigfm(base, base, FP_IMG_W, FP_IMG_H, 1, out);
+    int umin = 255, umax = 0;
+    for (int i = 0; i < FP_IMG_PX; i++) { if (out[i] < umin) umin = out[i]; if (out[i] > umax) umax = out[i]; }
+    CHECK(umax - umin <= 2);
+}
+
 int main(void)
 {
+    test_no_hang_with_finger_on();
+    test_sigfm_pipeline();
     test_enroll_duplicate();
     test_wait_finger_up();
     test_tmpl_store();

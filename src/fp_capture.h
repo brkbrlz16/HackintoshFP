@@ -45,7 +45,9 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
  * out (finger still down or event missed), <0 other errors. */
 int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms);
 
-/* Steps of the FDT flow, exposed so the tool can prompt between them. */
+/* Steps of the FDT flow, exposed so the tool can prompt between them.
+ * fp_fdt_sample_base: 0 ok, -2 a finger was on the sensor (ask the user to
+ * lift and retry), -1 no usable answer. */
 int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st);
 int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st);
 

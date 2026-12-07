@@ -110,6 +110,17 @@ so the template needs several overlapping views of the finger. A press in the
 same spot as an earlier one is rejected ("same spot as before") and doesn't
 count. That cut-off is `GOODIX_ENROLL_DUP_SCORE` (default 2000).
 
+`--verify` gives you up to 3 presses (lift between them), like Touch ID's
+retries. Images are prepared the same way as Rockytkg's driver: the no-finger
+baseline is subtracted and the background flattened before matching. Templates
+enrolled with 0.8 or earlier were made without that, so re-enroll after
+updating. To compare, `GOODIX_IMGPROC_BASELINE=0` / `GOODIX_IMGPROC_FLATFIELD=0`
+switch those steps off.
+
+To see what the matcher sees, run with `FPMATCH_DUMP=1` (e.g.
+`sudo FPMATCH_DUMP=1 ./fpmatch --verify`): every processed capture is saved to
+`~/Desktop/fpmatch-dump/` as a PGM.
+
 If genuine presses score below the threshold, tune it per-reader with
 `GOODIX_SIGFM_SCORE_THRESHOLD` (lower = more lenient), e.g.
 `sudo GOODIX_SIGFM_SCORE_THRESHOLD=6 ./fpmatch --verify`, and tell me the

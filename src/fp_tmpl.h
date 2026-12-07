@@ -17,7 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FP_TMPL_MAX_BLOBS 16
+#define FP_TMPL_MAX_BLOBS 32
 
 typedef struct {
     int      count;

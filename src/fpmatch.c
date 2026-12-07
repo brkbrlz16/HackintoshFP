@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include "fp_proto.h"
 #include "fp_usb.h"
@@ -26,7 +27,7 @@
 #include "fp_tmpl.h"
 #include "fp_enroll.h"
 
-#define FPMATCH_VERSION "0.8.0"
+#define FPMATCH_VERSION "0.9.0"
 
 static int load_key(uint8_t key[32])
 {
@@ -74,24 +75,62 @@ static fp_tls *bring_up(fp_io *io, fp_sensor_state *st, const uint8_t psk[32], i
     }
     fp_send_cmd(io, FP_CMD_TLS_CONFIRM, z2, 2);
     if (baseline) {
+        int r = -1;
         printf("Keep your finger OFF the reader for a moment...\n");
         if (io->sleep_ms) io->sleep_ms(io->ctx, 1500);
-        fp_fdt_sample_base(t, io, st);
-        fp_fdt_capture_base_image(t, io, st);
+        for (int tries = 0; tries < 8; tries++) {
+            r = fp_fdt_sample_base(t, io, st);
+            if (r != -2)
+                break;
+            printf("  a finger is on the reader - lift it off...\n");
+            if (io->sleep_ms) io->sleep_ms(io->ctx, 1500);
+        }
+        if (r == -2) {
+            printf("Couldn't take a clean reading with the finger still on the reader.\n");
+            fp_tls_free(t);
+            return NULL;
+        }
+        /* only capture the no-finger image right after a clean sample */
+        if (fp_fdt_capture_base_image(t, io, st) != 0)
+            printf("  (no-finger reference image failed; matching may be weaker)\n");
     }
     return t;
 }
 
-/* Capture one finger press and produce the enhanced 8-bit image SIGFM wants. */
-static int capture_enhanced(fp_tls *t, fp_io *io, fp_sensor_state *st, uint8_t *gray8)
+static int env_flag(const char *name, int def)
+{
+    const char *e = getenv(name);
+    return e ? atoi(e) != 0 : def;
+}
+
+/* FPMATCH_DUMP=1 saves every processed capture as a PGM, for diagnosis. */
+static void dump_pgm(const char *tag, const uint8_t *gray)
+{
+    static int seq = 0;
+    char dir[512], path[600];
+    const char *home = getenv("HOME") ? getenv("HOME") : ".";
+    if (!env_flag("FPMATCH_DUMP", 0))
+        return;
+    snprintf(dir, sizeof(dir), "%s/Desktop/fpmatch-dump", home);
+    mkdir(dir, 0755);
+    snprintf(path, sizeof(path), "%s/%s-%03d.pgm", dir, tag, ++seq);
+    fp_write_pgm(path, gray, FP_IMG_W, FP_IMG_H);
+}
+
+/* Capture one finger press and produce the 8-bit image SIGFM wants:
+ * baseline subtraction + flat-field + stretch + unsharp (Rockytkg's pipeline). */
+static int capture_enhanced(fp_tls *t, fp_io *io, fp_sensor_state *st, uint8_t *gray8,
+                            const char *tag)
 {
     static uint8_t img16[FP_IMG16_BYTES];
-    uint8_t base8[FP_IMG_PX];
     uint16_t size = 0;
     if (fp_capture_image_fdt(t, io, st, img16, &size, 20000) != 0 || size != FP_IMG16_BYTES)
         return -1;
-    fp_img16_to8(img16, FP_IMG_W, FP_IMG_H, base8);
-    fp_img_enhance(base8, gray8, FP_IMG_W, FP_IMG_H, 0.8f, 1.5f);
+    const uint8_t *base = (st->img_base_valid && env_flag("GOODIX_IMGPROC_BASELINE", 1))
+                          ? st->img_base : NULL;
+    fp_img16_to8_sigfm(img16, base, FP_IMG_W, FP_IMG_H,
+                       env_flag("GOODIX_IMGPROC_FLATFIELD", 1), gray8);
+    dump_pgm(tag, gray8);
     return 0;
 }
 
@@ -114,7 +153,7 @@ static int do_enroll(fp_io *io, const char *name, int n)
         uint8_t gray[FP_IMG_PX];
         int best = 0;
         printf("  press %d/%d: place your finger...\n", got + 1, n);
-        if (capture_enhanced(tls, io, &st, gray) != 0) {
+        if (capture_enhanced(tls, io, &st, gray, "enroll") != 0) {
             printf("    (no capture; try again)\n"); tries++; continue;
         }
         tries++;
@@ -166,33 +205,47 @@ static int do_verify(fp_io *io, const char *name)
 {
     uint8_t psk[32];
     fp_sensor_state st;
+    char names[64][64];
+    int cnt = 0;
+    if (name) {
+        snprintf(names[0], sizeof(names[0]), "%s", name);
+        cnt = 1;
+    } else {
+        cnt = fp_tmpl_list(names, 64);
+        if (cnt == 0) { printf("No enrolled fingers. Use --enroll first.\n"); return 1; }
+    }
     if (load_key(psk) != 0) { printf("No macOS key - run `sudo fppair --write` first.\n"); return 1; }
     fp_tls *tls = bring_up(io, &st, psk, 1);
     memset(psk, 0, sizeof(psk));
     if (!tls) return 1;
 
-    printf("\nPress the reader to verify...\n");
-    uint8_t gray[FP_IMG_PX];
-    int cr = capture_enhanced(tls, io, &st, gray);
-    fp_tls_free(tls);
-    if (cr != 0) { printf("No finger captured.\n"); return 1; }
-
     int thr = fp_sigfm_threshold();
-    int best = 0;
+    int attempts = 3, best = 0;
     char bn[64] = "";
-    if (name) {
-        verify_one(io, NULL, &st, gray, name, &best, bn, sizeof(bn));
-    } else {
-        char names[64][64];
-        int cnt = fp_tmpl_list(names, 64);
-        if (cnt == 0) { printf("No enrolled fingers. Use --enroll first.\n"); return 1; }
+    printf("\nPress the reader to verify...\n");
+    for (int a = 1; a <= attempts; a++) {
+        uint8_t gray[FP_IMG_PX];
+        if (capture_enhanced(tls, io, &st, gray, "verify") != 0) {
+            printf("  attempt %d: no finger captured\n", a);
+            continue;
+        }
+        best = 0; bn[0] = 0;
         for (int i = 0; i < cnt; i++)
             verify_one(io, NULL, &st, gray, names[i], &best, bn, sizeof(bn));
+        printf("  attempt %d: best score %d\n", a, best);
+        if (best >= thr)
+            break;
+        if (a < attempts) {
+            printf("  not recognized - lift and try again...\n");
+            fp_fdt_wait_finger_up(tls, io, &st, 10000);
+        }
     }
+    fp_tls_free(tls);
     if (best >= thr)
         printf("\nRESULT: MATCH '%s' (score %d, threshold %d)\n", bn, best, thr);
     else
-        printf("\nRESULT: no match (best score %d < threshold %d)\n", best, thr);
+        printf("\nRESULT: no match after %d attempts (best score %d < threshold %d)\n",
+               attempts, best, thr);
     return best >= thr ? 0 : 2;
 }
 
