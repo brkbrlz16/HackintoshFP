@@ -98,11 +98,17 @@ OpenCV, which is why the download includes a `libs/` folder next to it - keep
 them together. Templates store SIGFM features only, never raw images.
 
 ```sh
-sudo ./fpmatch --enroll index -n 8     # press 8 times for finger "index"
+sudo ./fpmatch --enroll index          # 12 presses for finger "index" (-n to change)
 sudo ./fpmatch --verify                # press once; matches against all fingers
 sudo ./fpmatch --list
 sudo ./fpmatch --delete index
 ```
+
+During enrollment, lift your finger completely when told to, and shift it a
+little each time (left/right/up/down, tip, sides): the sensor is only 80x64,
+so the template needs several overlapping views of the finger. A press in the
+same spot as an earlier one is rejected ("same spot as before") and doesn't
+count. That cut-off is `GOODIX_ENROLL_DUP_SCORE` (default 2000).
 
 If genuine presses score below the threshold, tune it per-reader with
 `GOODIX_SIGFM_SCORE_THRESHOLD` (lower = more lenient), e.g.

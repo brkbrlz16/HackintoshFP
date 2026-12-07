@@ -205,3 +205,12 @@ int mock_saw_cmd(const mock_dev *m, uint8_t cmd)
             return 1;
     return 0;
 }
+
+void mock_push_fdt(mock_dev *m, uint16_t irq)
+{
+    uint8_t d[16];
+    d[0] = (uint8_t)irq; d[1] = (uint8_t)(irq >> 8);   /* IrqStatus */
+    d[2] = 0x3F; d[3] = 0;                              /* touchflag */
+    for (int i = 4; i < 16; i += 2) { d[i] = 0x40; d[i + 1] = 0x01; }  /* raw, valid */
+    push_frame(m, 0x30, d, sizeof(d));                  /* cmd0 = 3: FDT event */
+}

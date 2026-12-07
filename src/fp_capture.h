@@ -40,6 +40,11 @@ int fp_sensor_config(fp_io *io, const uint8_t *otp, uint16_t otp_len,
 int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                          uint8_t *img16, uint16_t *size, int tmo_ms);
 
+/* After fp_capture_image_fdt succeeds it arms finger-up detection; this waits
+ * for the reader's finger-up event (IrqStatus 0x200). 0 = lifted, -2 = timed
+ * out (finger still down or event missed), <0 other errors. */
+int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms);
+
 /* Steps of the FDT flow, exposed so the tool can prompt between them. */
 int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st);
 int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st);

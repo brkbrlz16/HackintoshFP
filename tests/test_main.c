@@ -617,8 +617,43 @@ static void test_img_enhance(void)
     for (int i = 0; i < FP_IMG_PX; i++) CHECK(out[i] <= 255);   /* stays in range */
 }
 
+
+static void test_enroll_duplicate(void)
+{
+    fp_tmpl t;
+    uint8_t a[FP_IMG_PX], b[FP_IMG_PX];
+    int best = -1;
+    fill_img(a, 1); fill_img(b, 50);
+    fp_tmpl_init(&t);
+    CHECK(fp_enroll_add_image_ex(&t, a, FP_IMG_W, FP_IMG_H, 15, &best) >= FP_ENROLL_MIN_KEYPOINTS);
+    CHECK(t.count == 1);
+    /* same placement again: rejected as a duplicate, not stored */
+    CHECK(fp_enroll_add_image_ex(&t, a, FP_IMG_W, FP_IMG_H, 15, &best) == FP_ENROLL_DUPLICATE);
+    CHECK(best >= 15 && t.count == 1);
+    /* a different placement is accepted */
+    CHECK(fp_enroll_add_image_ex(&t, b, FP_IMG_W, FP_IMG_H, 15, &best) >= FP_ENROLL_MIN_KEYPOINTS);
+    CHECK(best < 15 && t.count == 2);
+    /* dup check off (0): same image is stored */
+    CHECK(fp_enroll_add_image_ex(&t, a, FP_IMG_W, FP_IMG_H, 0, NULL) >= FP_ENROLL_MIN_KEYPOINTS);
+    CHECK(t.count == 3);
+    fp_tmpl_free(&t);
+}
+
+static void test_wait_finger_up(void)
+{
+    mock_dev m; fp_io io; fp_sensor_state st;
+    memset(&st, 0, sizeof(st)); st.fdt_delta = 21;
+    mock_init(&m); mock_attach(&m, &io);
+    CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 1000) == -2);   /* nothing: times out */
+    mock_push_fdt(&m, 0x2);                                     /* a down event is not a lift */
+    mock_push_fdt(&m, 0x200);                                   /* the lift */
+    CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 1000) == 0);
+}
+
 int main(void)
 {
+    test_enroll_duplicate();
+    test_wait_finger_up();
     test_tmpl_store();
     test_enroll_verify();
     test_img_enhance();

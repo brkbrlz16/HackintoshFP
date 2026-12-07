@@ -47,5 +47,6 @@ typedef struct mock_dev {
 void mock_init(mock_dev *m);
 void mock_attach(mock_dev *m, fp_io *io);
 int  mock_saw_cmd(const mock_dev *m, uint8_t cmd);
+void mock_push_fdt(mock_dev *m, uint16_t irq);   /* queue an FDT event frame */
 
 #endif

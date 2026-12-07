@@ -426,20 +426,24 @@ static void arm_fdt_down(fp_io *io, fp_sensor_state *st)
     }
 }
 
+/* Shared by finger-detection capture and the wait for lift, so an event
+ * that arrives between the two calls is not lost. */
+static struct acc fdt_acc;
+
 int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                          uint8_t *img16, uint16_t *size, int tmo_ms)
 {
-    static struct acc a;
+    struct acc *const ap = &fdt_acc;
     static uint8_t pl[3 + 0x6C00];
     int deadline = tmo_ms > 0 ? tmo_ms : 15000;
     int rejects = 0;
 
     arm_fdt_down(io, st);
-    a.len = 0;
+    ap->len = 0;
     int img_req = 0;
     while (deadline > 0) {
         uint16_t plen = sizeof(pl);
-        int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
+        int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), 200);
         if (r < 0) return -3;
         if (r == 0) { deadline -= 200; continue; }
 
@@ -471,6 +475,26 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             img_req = 0;
             arm_fdt_down(io, st);              /* void/bad/drift: re-arm */
         }
+    }
+    return -2;
+}
+
+int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms)
+{
+    static uint8_t pl[3 + 0x6C00];
+    int deadline = tmo_ms > 0 ? tmo_ms : 10000;
+    while (deadline > 0) {
+        uint16_t plen = sizeof(pl);
+        int r = next_payload(tls, io, &fdt_acc, pl, &plen, sizeof(pl), 200);
+        if (r < 0) return -3;
+        if (r == 0) { deadline -= 200; continue; }
+        int irq = fdt_irq_status(pl, plen);
+        if (irq < 0)
+            continue;              /* stray image/ack frame: ignore */
+        if (plen >= 3 + 16 && irq == 0x200)
+            fdt_learn_down(st, &pl[3 + 4]);
+        if (irq == 0x200)
+            return 0;              /* finger lifted */
     }
     return -2;
 }

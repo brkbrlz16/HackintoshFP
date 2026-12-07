@@ -26,7 +26,7 @@
 #include "fp_tmpl.h"
 #include "fp_enroll.h"
 
-#define FPMATCH_VERSION "0.7.0"
+#define FPMATCH_VERSION "0.8.0"
 
 static int load_key(uint8_t key[32])
 {
@@ -107,23 +107,35 @@ static int do_enroll(fp_io *io, const char *name, int n)
 
     fp_tmpl_init(&t);
     int got = 0, tries = 0;
-    printf("\nEnrolling '%s': press the reader %d times (lift between presses).\n", name, n);
+    int dup = fp_enroll_dup_threshold();
+    printf("\nEnrolling '%s': %d presses. Lift completely between presses and shift\n"
+           "the finger a little each time (left/right/up/down, tip, sides).\n", name, n);
     while (got < n && tries < n * 4) {
         uint8_t gray[FP_IMG_PX];
-        printf("  press %d/%d ...\n", got + 1, n);
+        int best = 0;
+        printf("  press %d/%d: place your finger...\n", got + 1, n);
         if (capture_enhanced(tls, io, &st, gray) != 0) {
-            printf("  (no capture; try again)\n"); tries++; continue;
+            printf("    (no capture; try again)\n"); tries++; continue;
         }
-        int kp = fp_enroll_add_image(&t, gray, FP_IMG_W, FP_IMG_H);
         tries++;
-        if (kp < 0) { printf("  (feature extraction failed; try again)\n"); continue; }
-        if (kp < FP_ENROLL_MIN_KEYPOINTS) {
-            printf("  weak capture (%d features) - press more firmly/centered\n", kp);
-            continue;
+        int kp = fp_enroll_add_image_ex(&t, gray, FP_IMG_W, FP_IMG_H, dup, &best);
+        if (kp == FP_ENROLL_DUPLICATE)
+            printf("    same spot as before (score %d) - move your finger a bit\n", best);
+        else if (kp < 0)
+            printf("    (feature extraction failed; try again)\n");
+        else if (kp < FP_ENROLL_MIN_KEYPOINTS)
+            printf("    weak capture (%d features) - press more firmly/centered\n", kp);
+        else {
+            got++;
+            printf("    captured (%d features%s", kp, got > 1 ? ", " : ")\n");
+            if (got > 1) printf("closest earlier press scored %d)\n", best);
         }
-        printf("  captured (%d features)\n", kp);
-        got++;
-        if (io->sleep_ms) io->sleep_ms(io->ctx, 400);
+        if (got < n) {
+            printf("    lift your finger...\n");
+            if (fp_fdt_wait_finger_up(tls, io, &st, 10000) != 0)
+                printf("    (didn't see the lift - make sure the finger is off)\n");
+            if (io->sleep_ms) io->sleep_ms(io->ctx, 300);
+        }
     }
     fp_tls_free(tls);
     if (got < n) {
@@ -187,7 +199,7 @@ static int do_verify(fp_io *io, const char *name)
 int main(int argc, char **argv)
 {
     const char *name = NULL;
-    int mode = 0, n = 8;   /* 1 enroll, 2 verify, 3 list, 4 delete */
+    int mode = 0, n = 12;   /* 1 enroll, 2 verify, 3 list, 4 delete */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v")) fp_verbose = 1;
         else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--version")) { printf("fpmatch %s\n", FPMATCH_VERSION); return 0; }
