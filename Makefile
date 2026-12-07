@@ -59,7 +59,9 @@ ifeq ($(UNAME),Darwin)
   USB_CFLAGS    := -I$(LIBUSB_PREFIX)/include/libusb-1.0
   CRYPTO_CFLAGS := -I$(OPENSSL_PREFIX)/include
 
-  FRAMEWORKS := -lobjc -framework IOKit \
+  # macOS frameworks and Basic Security Module library
+  FRAMEWORKS := -lobjc -lbsm \
+                -framework IOKit \
                 -framework CoreFoundation \
                 -framework Security
 
@@ -165,9 +167,6 @@ $(BUILD)/fptests: $(TEST_SRC) $(HEADERS) | $(BUILD)
 
 test: $(BUILD)/fptests
 	./$(BUILD)/fptests
-
-# fpmatch (OpenCV 4)
-fpmatch: $(BUILD)/fpmatch
 
 # Compile C source files
 $(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
