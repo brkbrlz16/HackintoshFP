@@ -123,7 +123,7 @@ static void usage(void)
     fprintf(stderr,
         "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
         "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n"
-        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs on|off\n"
+        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs|wake-touch on|off\n"
         "              | calibrate | doctor | debug [on|off]\n");
 }
 
@@ -205,7 +205,8 @@ int main(int argc, char **argv)
                (!strcmp(argv[argi + 1], "on") || !strcmp(argv[argi + 1], "off"))) {
         const char *name = argv[argi];
         int sys = !strcmp(name, HFP_SET_LOCK_MESSAGE) || !strcmp(name, HFP_SET_SUDO) ||
-                  !strcmp(name, HFP_SET_ADMIN);
+                  !strcmp(name, HFP_SET_ADMIN) || !strcmp(name, HFP_SET_WAKE) ||
+                  !strcmp(name, HFP_SET_USB_SUSPEND);
         if (!sys && strcmp(name, HFP_SET_UNLOCK) && strcmp(name, HFP_SET_AUTOFILL)) {
             usage();
             return 2;
@@ -295,6 +296,7 @@ int main(int argc, char **argv)
             { HFP_SET_ADMIN,        "administrator requests     " },
             { HFP_SET_SUDO,         "sudo in Terminal           " },
             { HFP_SET_LOCK_MESSAGE, "lock-screen message        " },
+            { HFP_SET_WAKE,         "wake from sleep by touch   " },
         };
         for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
             printf("%s: %s\n", rows[i].label, xpc_dictionary_get_bool(r, rows[i].key) ? "on" : "off");

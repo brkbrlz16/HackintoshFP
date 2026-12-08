@@ -180,9 +180,13 @@ int fp_read_frame(fp_io *io, uint8_t *frame, uint16_t *len, int tmo_ms)
     int budget = tmo_ms > 0 ? tmo_ms : 2000;
 
     while (budget > 0) {
-        int r = io->read(io->ctx, buf, sizeof(buf), 100);
-        if (r <= 0) {               /* timeout or error: spend budget */
-            budget -= 100;
+        /* one read for the whole wait (up to 1 s): every timed-out read is a kernel log line */
+        int slice = budget < 1000 ? budget : 1000;
+        int r = io->read(io->ctx, buf, sizeof(buf), slice);
+        if (r < 0)
+            return FP_IO_ERROR;     /* the reader is gone: never wait on it */
+        if (r == 0) {               /* timeout: spend budget */
+            budget -= slice;
             continue;
         }
         uint8_t hi = (uint8_t)(buf[0] >> 4);
@@ -204,7 +208,9 @@ int fp_read_frame(fp_io *io, uint8_t *frame, uint16_t *len, int tmo_ms)
         uint16_t have = (uint16_t)first;
         while (have < total) {
             r = io->read(io->ctx, buf, sizeof(buf), 100);
-            if (r <= 0) {
+            if (r < 0)
+                return FP_IO_ERROR;
+            if (r == 0) {
                 budget -= 100;
                 if (budget <= 0)
                     return -1;
@@ -240,6 +246,8 @@ int fp_cmd_wait(fp_io *io, uint8_t cmd, const uint8_t *data, uint16_t len,
 
     while (budget > 0) {
         r = fp_read_frame(io, frame, &flen, 200);
+        if (r == FP_IO_ERROR)
+            return r;
         if (r < 0) {
             budget -= 200;
             continue;

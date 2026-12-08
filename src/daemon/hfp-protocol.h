@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.13.5"
+#define HFP_VERSION        "0.14.0"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -128,6 +128,8 @@
 #define HFP_KEY_DEBUG     "debug"        /* debug: images being kept */
 #define HFP_KEY_IMAGES    "images"       /* debug: how many */
 #define HFP_KEY_PATH      "path"         /* debug: where */
+#define HFP_KEY_PAUSE     "pause"        /* enroll: stop between the rounds until "continue" */
+#define HFP_KEY_USAGE     "usage"        /* doctor: seconds the reader was open in the last hour */
 #define HFP_KEY_PROMPT    "prompt"       /* verify (pam_hfp): also show the GUI's panel */
 #define HFP_KEY_KIND      "kind"         /* prompt-show: HFP_KIND_* */
 #define HFP_KIND_ADMIN    "admin"        /* an administrator request (authorization plugin) */
@@ -157,6 +159,7 @@
 #define HFP_OP_WAKE      "wake"       /* the agent only: wait for any touch (dark display) */
 #define HFP_OP_PROMPT_HELLO  "prompt-hello"   /* the GUI's prompt app, in the console session */
 #define HFP_OP_PROMPT_ANSWER "prompt-answer"  /* it: HFP_ANSWER_* for request "gen" */
+#define HFP_OP_CONTINUE  "continue"   /* the client running an enroll with "pause": go on */
 #define HFP_OP_CALIBRATE "calibrate"  /* the console user or root: measure the empty reader again,
                                        * then one touch confirms (events: calibrating, place) */
 #define HFP_OP_DOCTOR    "doctor"     /* anyone: "checks" array of { name, state, message, fix } */
@@ -172,6 +175,8 @@
 #define HFP_EV_PROGRESS    "progress"
 #define HFP_EV_RETRY       "retry"
 #define HFP_EV_CALIBRATING "calibrating"
+#define HFP_EV_ADJUST      "adjust"      /* enroll with "pause": round 1 done - wait for continue */
+#define HFP_EV_READY       "reader-ready" /* to the helper: the reader is back after wake */
 /* to the prompt app (admin requests): show / update / close its window */
 #define HFP_EV_PROMPT_SHOW   "prompt-show"    /* "gen", "kind", "app", "right", "client", "timeout" */
 #define HFP_EV_PROMPT_UPDATE "prompt-update"  /* "gen", "message" */
@@ -183,6 +188,8 @@
 #define HFP_SET_LOCK_MESSAGE "lock-message"   /* system: the lock-screen message */
 #define HFP_SET_SUDO         "sudo"           /* system: pam_hfp in sudo_local */
 #define HFP_SET_ADMIN        "admin-dialogs"  /* system: the authorization plugin's rights */
+#define HFP_SET_WAKE         "wake-touch"     /* system: a touch wakes the Mac from sleep */
+#define HFP_SET_USB_SUSPEND  "usb-suspend"    /* system, experimental: suspend the idle reader */
 
 /* errors */
 #define HFP_ERR_BAD_REQUEST       "bad-request"

@@ -159,6 +159,10 @@ int fp_tls_pump_handshake(fp_tls *t, fp_io *io, char *err, size_t errlen)
         /* need more bytes from the reader */
         uint16_t flen = 0;
         int r = fp_read_frame(io, frame, &flen, 2000);
+        if (r == FP_IO_ERROR) {
+            snprintf(err, errlen, "the reader stopped responding (USB)");
+            return -3;
+        }
         if (r < 0) {
             if (++misses >= 3) {
                 snprintf(err, errlen, "no TLS reply from the reader "

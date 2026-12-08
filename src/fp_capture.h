@@ -78,6 +78,10 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
  * out (finger still down or event missed), <0 other errors. */
 int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms);
 
+/* Before system sleep: arm = 1 leaves finger detection armed, so a touch makes the reader
+ * signal a wake; arm = 0 resets the sensor to idle (it then can't). 0 ok. */
+int fp_fdt_prepare_sleep(fp_io *io, fp_sensor_state *st, int arm);
+
 /* Steps of the FDT flow, exposed so the tool can prompt between them.
  * fp_fdt_sample_base: 0 ok, -2 a finger was on the sensor (ask the user to
  * lift and retry), -1 no usable answer. */

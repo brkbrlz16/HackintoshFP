@@ -36,7 +36,12 @@
 #define FP_DT_PSK_WB        0xBB010003u  /* white-box encrypted PSK (102 B) */
 #define FP_DT_PSK_HASH      0xBB020003u  /* SHA-256 of the WB blob, computed by the MCU */
 
-/* Byte transport. read() returns >0 bytes, 0 on timeout, <0 on error. */
+/* Transport error from read()/write(): the device is gone or the transfer failed. Distinct
+ * from every code the layers above give their own meaning (-4 is "cancelled" there - and also
+ * libusb's LIBUSB_ERROR_NO_DEVICE, which once made a vanished reader look like a cancel). */
+#define FP_IO_ERROR (-9)
+
+/* Byte transport. read() returns >0 bytes, 0 on timeout, <0 (FP_IO_ERROR) on error. */
 typedef struct fp_io {
     void *ctx;
     int (*write)(void *ctx, const uint8_t *buf, size_t n);

@@ -34,6 +34,14 @@ int     hfp_check_password(const char *user, const char *password);
 int     hfp_lw_text_get(char *out, size_t cap);
 int     hfp_lw_text_set(const char *text);
 
+/* The reader's USB power state from the IORegistry (IOPowerManagement CurrentPowerState:
+ * 2 on, 1 low power, 0 off/suspended), or -1 when it can't be read. */
+int     hfp_usb_power_state(void);
+
+/* Experimental (the "usb-suspend" switch): suspend / resume the reader's USB device while it
+ * isn't in use. 0 ok; < 0 an IOKit error (logged by the caller). */
+int     hfp_usb_suspend(int suspend);
+
 /* Seconds since the epoch at which this boot started (kern.boottime). */
 int64_t hfp_boot_time(void);
 

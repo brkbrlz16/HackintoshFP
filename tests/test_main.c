@@ -1090,6 +1090,9 @@ static void engine_mock_reset(void)
     g_em.lift_on_arm = 1;
 }
 
+static int n_pauses, pause_answer;
+static int pause_count(void *ctx) { (void)ctx; n_pauses++; return pause_answer; }
+
 static void test_engine(void)
 {
     hfp_engine e;
@@ -1135,6 +1138,16 @@ static void test_engine(void)
     n_events = n_progress = n_retry = 0;
     CHECK(hfp_engine_enroll(&e, 3, &t, ev_count, NULL) == 0);
     CHECK(t.count == 3 && n_progress == 3 && n_retry == 0);
+    fp_tmpl_free(&t);
+    /* with a pause between the rounds: called once; stopping there ends the enrollment */
+    n_pauses = 0; pause_answer = 0;
+    e.pause = pause_count;
+    CHECK(hfp_engine_enroll(&e, 3, &t, ev_count, NULL) == 0 && n_pauses == 1 && t.count == 3);
+    fp_tmpl_free(&t);
+    n_pauses = 0; pause_answer = HFP_E_TIMEOUT;
+    CHECK(hfp_engine_enroll(&e, 3, &t, ev_count, NULL) == HFP_E_TIMEOUT && n_pauses == 1 && t.count == 0);
+    e.pause = NULL;
+    CHECK(hfp_engine_enroll(&e, 3, &t, ev_count, NULL) == 0);
     CHECK(access(basep, F_OK) == 0);          /* baseline proven by a real press: saved */
     fp_tmpl_free(&t);
     /* with the duplicate check, an unmoving finger never completes enrollment */
@@ -1182,6 +1195,16 @@ static void test_engine(void)
     t0 = now_ms();
     { int vr = hfp_engine_verify(&e, c, 2, 3, 3, ev_count, fail_cb, NULL, &match, &score); if (vr != HFP_E_TIMEOUT) fprintf(stderr, "verify -> %d\n", vr); CHECK(vr == HFP_E_TIMEOUT); }
     CHECK(now_ms() - t0 < 6000);
+
+    /* the reader vanishes mid-wait (USB reset, wake): an I/O error, never "cancelled" */
+    g_em.down_on_arm = 1; g_em.down_every_arm = 1;
+    e.press_quiet_ms = 5000;
+    g_em.gone = 1;
+    { int vr = hfp_engine_verify(&e, c, 2, 5, 3, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != HFP_E_IO) fprintf(stderr, "vanished reader -> %d\n", vr);
+      CHECK(vr == HFP_E_IO); }
+    g_em.gone = 0;
+    hfp_engine_end(&e);
 
     /* recalibrate: the saved calibration is replaced, and kept only after a confirming touch */
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;

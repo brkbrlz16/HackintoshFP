@@ -186,6 +186,28 @@ They still work, but only while the service isn't using the reader (it lets go
 20 s after each use). Prefer `hfpctl`; `sudo hfpctl repair` re-checks the
 pairing on demand.
 
+## Sleep and wake
+
+On wake, macOS power-cycles the reader's USB port, so the reader comes back as a
+new device about a second later. The service waits for it, reconnects, and
+tells the lock-screen helper, so the next touch unlocks.
+
+```sh
+sudo hfpctl set wake-touch on    # a touch wakes the Mac from sleep (or the pane's switch)
+```
+With **wake by touch** on, the reader is left watching for a finger when the Mac
+sleeps, so a touch wakes it (a background "DarkWake" that macOS, or a helper
+such as wakeupscr, turns into a full wake). The touch that wakes it is lost while
+the reader restarts; the next one unlocks. Off (the default), the reader is put
+to idle before sleep and can't wake the Mac.
+
+While the display is dark but the Mac is awake and unlocked, a touch wakes the
+display, for the first 10 minutes of darkness.
+
+`sudo hfpctl set usb-suspend on` is an experiment: the reader's USB device is
+suspended when unused (as Windows does) and resumed when needed. `hfpctl doctor`
+shows the USB power state and how long the reader was in use in the last hour.
+
 ## When something's off
 
 ```sh

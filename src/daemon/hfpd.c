@@ -75,7 +75,9 @@ static unsigned         g_idle_gen;           /* sensor queue */
 static volatile int     g_sleeping;           /* between "will sleep" and the wake re-check */
 static volatile time_t  g_sleep_at;
 /* "going to sleep" expires on its own (by the wall clock), in case a wake event is missed */
-#define SLEEPING() (g_sleeping && time(NULL) - g_sleep_at < 60)
+static time_t g_wake_at;     /* wake notification; 0 while asleep */
+/* Asleep, or awake but the reader isn't back yet (the safety limit: 30 s after wake). */
+#define SLEEPING() (g_sleeping && (!g_wake_at || time(NULL) - g_wake_at < 30))
 
 enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE, OP_AUTOFILL, OP_WAKE,
        OP_CALIBRATE };
@@ -98,6 +100,8 @@ typedef struct op {
     hfp_prompt       *prompt;
     xpc_connection_t  prompt_conn;   /* the GUI's prompt app showing this request, if any */
     volatile int      user_cancel;   /* the prompt app's Cancel (not "Use Password") */
+    int               want_pause;    /* enroll: stop between the rounds until "continue" */
+    volatile int      cont;          /* ... and here it is */
     unsigned          gen;
 } op;
 
@@ -213,7 +217,6 @@ static int admin_enabled(void)
 #define LM_MISS "\xF0\x9F\xAB\x86 Not recognised. Try again."
 
 static char   g_lm_last[256];    /* main queue: what we last wrote ("" = none of ours) */
-static time_t g_lm_miss_until;
 
 static int lm_ours(const char *t)
 {
@@ -289,7 +292,7 @@ static void lm_update(void)
         if (!ready)
             want = lm_original();          /* can't unlock by fingerprint at all */
         else if (st == HFP_POL_OK)
-            want = time(NULL) < g_lm_miss_until ? LM_MISS : LM_NORMAL;
+            want = LM_NORMAL;      /* macOS reads it once per lock: a "miss" text would never show */
         else
             want = LM_PASSWORD;            /* restart / 48 hours / too many attempts */
     }
@@ -473,6 +476,9 @@ static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, con
 
 /* ---------------------------------------------------------- sensor ops */
 
+static int usage_last_hour(void);
+static volatile int g_usb_suspended;   /* the usb-suspend experiment suspended the reader */
+
 static void schedule_idle_close(void)
 {
     unsigned gen = ++g_idle_gen;                    /* sensor queue */
@@ -480,14 +486,25 @@ static void schedule_idle_close(void)
         if (gen == g_idle_gen && g_engine.open) {
             hfp_engine_end(&g_engine);
             logf_("idle: reader released");
+            if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 0)) {
+                int sr = hfp_usb_suspend(1);
+                g_usb_suspended = sr == 0;
+                logf_("idle: USB suspend (experimental) %s (%d); power state now %d",
+                      sr == 0 ? "done" : "failed", sr, hfp_usb_power_state());
+            }
         }
     });
 }
+
+static const char *op_name(int kind);
 
 static void ev_cb(void *ctx, const hfp_event *e)
 {
     op *o = ctx;
     send_event(o->conn, e);
+    /* what the reader reports while waiting: so a touch that "does nothing" shows up here */
+    if (!strcmp(e->ev, HFP_EV_CALIBRATING) || (!strcmp(e->ev, HFP_EV_LIFT) && e->message))
+        logf_("%s: %s", op_name(o->kind), e->message ? e->message : "measuring the empty reader");
     if ((o->prompt || o->prompt_conn) && !strcmp(e->ev, HFP_EV_RETRY)) {
         char msg[400];
         snprintf(msg, sizeof(msg), "Not recognised. Try again (%d of %d).", e->stage + 1, e->stages);
@@ -506,9 +523,26 @@ static void ev_cb(void *ctx, const hfp_event *e)
     }
 }
 
+static const char *op_name(int kind)
+{
+    switch (kind) {
+    case OP_ENROLL: return "enroll";
+    case OP_VERIFY: return "verify";
+    case OP_IDENTIFY: return "identify";
+    case OP_UNLOCK: return "unlock";
+    case OP_AUTHORIZE: return "authorize";
+    case OP_AUTOFILL: return "autofill";
+    case OP_WAKE: return "wake";
+    case OP_CALIBRATE: return "calibrate";
+    default: return "op";
+    }
+}
+
 static int fail_cb(void *ctx)
 {
     op *o = ctx;
+    logf_("%s: press not recognised (score %d, needs %d)", op_name(o->kind), g_engine.last_score,
+          g_engine.threshold);
     if (o->kind != OP_VERIFY && o->kind != OP_UNLOCK && o->kind != OP_AUTOFILL)
         return 0;
     pthread_mutex_lock(&g_policy_lock);
@@ -635,6 +669,22 @@ static void reply_match(op *o, const hfp_cand *m, int score)
 }
 
 /* Runs on the sensor queue; always replies. */
+/* enroll: "Adjust Your Grip" - wait for the client's "continue" (2 minutes at most). */
+static int pause_cb(void *ctx)
+{
+    op *o = ctx;
+    if (!o->want_pause)
+        return 0;
+    logf_("enroll: round 1 done - waiting for Continue");
+    for (int i = 0; i < 1200; i++) {
+        if (g_engine.cancel) return HFP_E_CANCELLED;
+        if (o->cont) return 0;
+        usleep(100 * 1000);
+    }
+    logf_("enroll: nobody continued - stopped");
+    return HFP_E_TIMEOUT;
+}
+
 static void run_op(op *o)
 {
     int r = 0;
@@ -674,7 +724,9 @@ static void run_op(op *o)
     } else if (o->kind == OP_ENROLL) {
         fp_tmpl t;
         g_engine.press_quiet_ms = 5000;   /* as the command line had it (not a leftover 30 s) */
+        g_engine.pause = pause_cb;
         r = hfp_engine_enroll(&g_engine, o->presses, &t, ev_cb, o);
+        g_engine.pause = NULL;
         if (r == 0) {
             int id = 0;
             if (hfp_store_add(o->uid, o->label, &t, &id) != 0) {
@@ -725,6 +777,8 @@ static void run_op(op *o)
                                                 : "no fingerprints enrolled");
         } else {
             int match = -1, score = 0;
+            logf_("%s: waiting for a finger (%d fingerprint%s, %d s, %d %s)", op_name(o->kind), n,
+                  n == 1 ? "" : "s", o->timeout, o->tries, o->tries == 1 ? "try" : "tries");
             /* the lock screen can wait a long time: don't recalibrate every few seconds */
             g_engine.press_quiet_ms = o->kind == OP_UNLOCK ? 30000 : 5000;
             if (o->kind == OP_UNLOCK)
@@ -752,8 +806,7 @@ static void run_op(op *o)
                 xpc_object_t rep = reply_new(o->req);
                 xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, false);
                 reply_send(o->conn, rep);
-                if (o->kind == OP_UNLOCK)
-                    dispatch_async(q_main, ^{ g_lm_miss_until = time(NULL) + 4; lm_update(); });
+
                 logf_("%s: no match (best score %d, needs %d)",
                       o->kind == OP_UNLOCK ? "unlock" : o->kind == OP_AUTOFILL ? "autofill" :
                       o->kind == OP_VERIFY ? "verify" : "identify", score, g_engine.threshold);
@@ -768,14 +821,20 @@ static void run_op(op *o)
             } else {
                 reply_error(o->conn, o->req, engine_err_code(r), "%s",
                             g_engine.err[0] ? g_engine.err : "no finger read");
+                if (r != HFP_E_TIMEOUT || o->kind != OP_UNLOCK)   /* the lock screen times out every minute */
+                    logf_("%s: ended - %s (%s)", op_name(o->kind), engine_err_code(r),
+                          g_engine.err[0] ? g_engine.err : "no finger read");
             }
         }
         for (int i = 0; i < n; i++)
             fp_tmpl_free(&cands[i].t);
     }
     g_device_ok = g_engine.open ? 1 : (r == HFP_E_NO_DEVICE ? 0 : g_device_ok);
-    if (r == HFP_E_IO || r == HFP_E_TLS || r == HFP_E_PAIRING)
+    if (r == HFP_E_IO || r == HFP_E_TLS || r == HFP_E_PAIRING || r == HFP_E_NO_DEVICE) {
         hfp_engine_end(&g_engine);                     /* start clean next time */
+        logf_("%s: reader connection closed after an error - it's reopened on the next request",
+              op_name(o->kind));
+    }
     schedule_idle_close();
 }
 
@@ -884,6 +943,7 @@ static void do_sensor_op(xpc_connection_t c, xpc_object_t req, int kind)
     o->timeout = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TIMEOUT), 3, HFP_TIMEOUT_MAX, HFP_TIMEOUT_DEFAULT);
     o->tries = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TRIES), 1, HFP_TRIES_MAX, HFP_TRIES_DEFAULT);
     o->presses = clamp(xpc_dictionary_get_int64(req, HFP_KEY_PRESSES), 4, FP_TMPL_MAX_ENROLLED, HFP_PRESSES_DEFAULT);
+    o->want_pause = kind == OP_ENROLL && xpc_dictionary_get_bool(req, HFP_KEY_PAUSE);
 
     if (kind == OP_IDENTIFY) {
         if (xpc_connection_get_euid(c) != 0) {
@@ -984,6 +1044,13 @@ static void do_password(xpc_connection_t c, xpc_object_t req)
     }
     if (require_password(c, req, uid, name, "password") != 0)
         return;
+    reply_send(c, reply_new(req));
+}
+
+static void do_continue(xpc_connection_t c, xpc_object_t req)
+{
+    if (g_busy && g_busy->conn == c && g_busy->kind == OP_ENROLL)
+        g_busy->cont = 1;
     reply_send(c, reply_new(req));
 }
 
@@ -1254,6 +1321,9 @@ static void do_settings_get(xpc_connection_t c, xpc_object_t req)
     xpc_dictionary_set_bool(r, HFP_SET_LOCK_MESSAGE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_SUDO, sudo_enabled() != 0);
     xpc_dictionary_set_bool(r, HFP_SET_ADMIN, admin_enabled() != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_WAKE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE, 0) != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_USB_SUSPEND,
+                            hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, hfp_secret_exists(name) != 0);
     xpc_dictionary_set_bool(r, HFP_KEY_IS_ADMIN, user_is_admin(uid) != 0);
     xpc_dictionary_set_int64(r, HFP_KEY_FINGER_COUNT, nf > 0 ? nf : 0);
@@ -1338,8 +1408,9 @@ static void do_settings_set(xpc_connection_t c, xpc_object_t req)
 
     /* system-wide switches: an administrator, with their password (root needs neither) */
     int is_lm = !strcmp(key, HFP_SET_LOCK_MESSAGE), is_sudo = !strcmp(key, HFP_SET_SUDO),
-        is_admin = !strcmp(key, HFP_SET_ADMIN);
-    if (!is_lm && !is_sudo && !is_admin) {
+        is_admin = !strcmp(key, HFP_SET_ADMIN), is_wake = !strcmp(key, HFP_SET_WAKE),
+        is_susp = !strcmp(key, HFP_SET_USB_SUSPEND);
+    if (!is_lm && !is_sudo && !is_admin && !is_wake && !is_susp) {
         reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown setting '%s'", key);
         return;
     }
@@ -1351,7 +1422,15 @@ static void do_settings_set(xpc_connection_t c, xpc_object_t req)
         if (check_password_req(c, req, uid, name, key) != 0)
             return;
     }
-    if (is_lm) {
+    if (is_wake || is_susp) {
+        if (hfp_settings_set(HFP_SETTINGS_FILE, key, on ? "1" : "0") != 0) {
+            reply_error(c, req, HFP_ERR_STORAGE, "could not save the setting");
+            return;
+        }
+        logf_("%s %s (by %s)", is_wake ? "wake by touch" : "USB suspend (experimental)",
+              on ? "on" : "off", name);
+        reply_send(c, reply_new(req));
+    } else if (is_lm) {
         lm_enable(on);
         logf_("lock-screen message %s (by %s)", on ? "on" : "off", name);
         reply_send(c, reply_new(req));
@@ -1686,6 +1765,18 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
                   have ? cur : "", have ? "\")" : "");
     }
 
+    {
+        int used = usage_last_hour(), ps = hfp_usb_power_state();
+        check_add(arr, "reader use", "info", NULL,
+                  "open %d min %d s in the last hour (%d%%); USB power state now: %s", used / 60,
+                  used % 60, used * 100 / 3600,
+                  ps < 0 ? "unknown" : ps >= 2 ? "on" : ps == 1 ? "low power" : "off/suspended");
+    }
+    if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE, 0))
+        check_add(arr, "wake by touch", "info", NULL, "on: the reader stays watching during sleep");
+    if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 0))
+        check_add(arr, "USB suspend", "info", NULL, "on (experimental): the idle reader is suspended");
+
     if (access(DEBUG_FLAG, F_OK) == 0 || debug_image_count())
         check_add(arr, "debug images", "warn", "sudo hfpctl debug off",
                   "%s, %d image(s) in %s (deleted after 24 hours)",
@@ -1698,6 +1789,8 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
 }
 
 static void handle(xpc_connection_t c, xpc_object_t req);
+static int usage_last_hour(void);
+static void handle_after_preempt(xpc_connection_t c, xpc_object_t req);
 
 /* A wake wait only exists while nothing else wants the reader: a real request stops it and is
  * handled once the reader is free (a few hundred milliseconds). */
@@ -1710,13 +1803,19 @@ static int preempt_wake(xpc_connection_t c, xpc_object_t req, const char *opn, i
         return 0;
     int wants = 0;
     for (int i = 0; sensor_ops[i]; i++) wants |= !strcmp(opn, sensor_ops[i]);
-    if (!wants || depth > 20)
+    if (!wants)
         return 0;
+    if (depth > 20) {                   /* ~3 s and the wake wait still hasn't ended: give up */
+        logf_("%s: the reader didn't free up in time", opn);
+        reply_error(c, req, HFP_ERR_BUSY, "the reader is busy");
+        return 1;
+    }
     g_engine.cancel = 1;
     xpc_retain(c); xpc_retain(req);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), q_main, ^{
+        /* keep counting: handle() would start again at 0 and could wait forever */
         if (!preempt_wake(c, req, opn, depth + 1))
-            handle(c, req);
+            handle_after_preempt(c, req);
         xpc_release(c); xpc_release(req);
     });
     return 1;
@@ -1728,6 +1827,12 @@ static void handle(xpc_connection_t c, xpc_object_t req)
     if (!opn) { reply_error(c, req, HFP_ERR_BAD_REQUEST, "no op"); return; }
     if (preempt_wake(c, req, opn, 0))
         return;
+    handle_after_preempt(c, req);
+}
+
+static void handle_after_preempt(xpc_connection_t c, xpc_object_t req)
+{
+    const char *opn = xpc_dictionary_get_string(req, HFP_KEY_OP);
     if (!strcmp(opn, HFP_OP_STATUS))        do_status(c, req);
     else if (!strcmp(opn, HFP_OP_LIST))     do_list(c, req);
     else if (!strcmp(opn, HFP_OP_ENROLL))   do_sensor_op(c, req, OP_ENROLL);
@@ -1751,6 +1856,7 @@ static void handle(xpc_connection_t c, xpc_object_t req)
     else if (!strcmp(opn, HFP_OP_PROMPT_HELLO))  do_prompt_hello(c, req);
     else if (!strcmp(opn, HFP_OP_PROMPT_ANSWER)) do_prompt_answer(c, req);
     else if (!strcmp(opn, HFP_OP_CALIBRATE)) do_calibrate(c, req);
+    else if (!strcmp(opn, HFP_OP_CONTINUE))  do_continue(c, req);
     else if (!strcmp(opn, HFP_OP_DOCTOR))    do_doctor(c, req);
     else if (!strcmp(opn, HFP_OP_DEBUG))     do_debug(c, req);
     else reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown op '%s'", opn);
@@ -1774,6 +1880,24 @@ static void peer_gone(xpc_connection_t c)
 
 /* ------------------------------------------------------ console + power */
 
+/* How long the reader was open: seconds per minute for the last hour (main queue, 1 Hz). */
+static unsigned short g_usage[60];
+static int g_usage_min = -1;
+
+static void usage_tick(void)
+{
+    int m = (int)((time(NULL) / 60) % 60);
+    if (m != g_usage_min) { g_usage[m] = 0; g_usage_min = m; }
+    if (g_engine.open && g_usage[m] < 60) g_usage[m]++;
+}
+
+static int usage_last_hour(void)
+{
+    int t = 0;
+    for (int i = 0; i < 60; i++) t += g_usage[i];
+    return t;
+}
+
 static void console_poll(void)
 {
     hfp_console now = hfp_console_get();
@@ -1782,6 +1906,7 @@ static void console_poll(void)
     if (++ticks % 60 == 1)
         debug_cleanup();
     lm_update();
+    usage_tick();
     if (now.uid == was.uid && now.locked == was.locked)
         return;
     g_console = now;
@@ -1808,33 +1933,69 @@ static void console_poll(void)
     }
 }
 
+/* Tell the lock-screen helpers the reader is back (after wake): they start waiting again. */
+static void notify_agents_ready(void)
+{
+    for (size_t i = 0; i < sizeof(g_agents) / sizeof(g_agents[0]); i++) {
+        if (!g_agents[i].conn) continue;
+        xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_READY);
+        xpc_connection_send_message(g_agents[i].conn, m);
+        xpc_release(m);
+    }
+}
+
 static void on_power(int waking)
 {
     if (!waking) {
-        /* stop anything running and let go of the reader before sleeping */
+        /* Stop anything running. Then, by the "wake by touch" switch, leave the reader watching
+         * for a finger (a touch wakes the Mac) or put it to idle, and let go of it. */
+        int arm = hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE, 0);
         g_sleep_at = time(NULL);
+        g_wake_at = 0;
         g_sleeping = 1;
         g_engine.cancel = 1;
+        __block int pr = 0;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(q_sensor, ^{
-            hfp_engine_end(&g_engine);
+            g_engine.cancel = 0;
+            pr = hfp_engine_prepare_sleep(&g_engine, arm);
             dispatch_semaphore_signal(done);
         });
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        long timed_out = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
         dispatch_release(done);
-        logf_("sleep: reader released");
+        logf_("sleep: reader %s and released%s", arm ? "left watching for a touch (wake by touch)"
+                                                    : "set to idle", timed_out ? " (timed out)" :
+                                                    pr ? " (it didn't answer)" : "");
         return;
     }
-    logf_("wake: checking the pairing shortly");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), q_sensor, ^{
+    /* macOS power-cycles the reader's port on wake: it comes back as a new device shortly.
+     * Nothing may use it until then; reconnect as soon as it's there. */
+    g_wake_at = time(NULL);
+    logf_("wake: waiting for the reader to come back");
+    dispatch_async(q_sensor, ^{
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        hfp_engine_end(&g_engine);                 /* the old device is gone */
         g_engine.cancel = 0;
-        int rep = 0;
-        int r = hfp_engine_repair(&g_engine, &rep);
-        g_device_ok = r == HFP_E_NO_DEVICE ? 0 : 1;
-        g_paired = r == 0;
-        if (rep) logf_("wake: reader re-paired to macOS");
-        else if (r) logf_("wake: pairing check failed: %s", g_engine.err);
-        g_sleeping = 0;
+        int r = HFP_E_NO_DEVICE, rep = 0, tries = 0;
+        while (tries++ < 40) {                     /* up to ~10 s */
+            usleep(250 * 1000);
+            r = hfp_engine_repair(&g_engine, &rep);
+            if (r != HFP_E_NO_DEVICE) break;
+        }
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        dispatch_async(q_main, ^{
+            g_device_ok = r == HFP_E_NO_DEVICE ? 0 : 1;
+            g_paired = r == 0;
+            if (rep) logf_("wake: reader re-paired to macOS");
+            if (r) logf_("wake: reader not ready after %ld ms: %s", ms, g_engine.err);
+            else logf_("wake: reader ready after %ld ms", ms);
+            g_sleeping = 0;
+            notify_agents_ready();
+        });
     });
 }
 
@@ -1860,7 +2021,17 @@ static void startup_repair(int attempt)
 
 /* -------------------------------------------------------------- main */
 
-static int usb_open(void *ctx, fp_io *io) { (void)ctx; return fp_usb_open(io, NULL, 0); }
+static int usb_open(void *ctx, fp_io *io)
+{
+    (void)ctx;
+    if (g_usb_suspended) {                 /* the experiment suspended it: wake it first */
+        int rr = hfp_usb_suspend(0);
+        g_usb_suspended = 0;
+        usleep(50 * 1000);
+        if (rr) logf_("USB resume (experimental) failed (%d)", rr);
+    }
+    return fp_usb_open(io, NULL, 0);
+}
 static void usb_close(void *ctx, fp_io *io) { (void)ctx; fp_usb_close(io); }
 
 int main(int argc, char **argv)

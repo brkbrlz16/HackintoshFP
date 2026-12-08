@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <libusb.h>
 #include "fp_usb.h"
 
@@ -81,14 +82,32 @@ static void find_endpoints(struct fp_usb *u)
     libusb_free_config_descriptor(cfg);
 }
 
+/* One line per error, with the time, and not 100 identical lines in a row. */
+static void usb_log(const char *what, int r)
+{
+    static int last_r, repeats;
+    static char last_what[8];
+    char ts[32];
+    time_t t = time(NULL);
+    if (r == last_r && !strcmp(what, last_what) && ++repeats > 3) {
+        if (repeats == 4) fprintf(stderr, "[usb] (repeating - further identical errors not shown)\n");
+        return;
+    }
+    if (r != last_r || strcmp(what, last_what)) repeats = 0;
+    last_r = r;
+    snprintf(last_what, sizeof(last_what), "%s", what);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", localtime(&t));
+    fprintf(stderr, "%s [usb] %s: %s\n", ts, what, libusb_error_name(r));
+}
+
 static int usb_write(void *ctx, const uint8_t *buf, size_t n)
 {
     struct fp_usb *u = ctx;
     int done = 0;
     int r = libusb_bulk_transfer(u->h, u->ep_out, (unsigned char *)buf, (int)n, &done, 1000);
     if (r < 0) {
-        fprintf(stderr, "[usb] write: %s\n", libusb_error_name(r));
-        return r;
+        usb_log("write", r);
+        return FP_IO_ERROR;           /* never a libusb code: -4 (NO_DEVICE) means "cancelled" above */
     }
     return done;
 }
@@ -101,8 +120,8 @@ static int usb_read(void *ctx, uint8_t *buf, size_t cap, int tmo_ms)
     if (r == LIBUSB_ERROR_TIMEOUT)
         return done > 0 ? done : 0;
     if (r < 0) {
-        fprintf(stderr, "[usb] read: %s\n", libusb_error_name(r));
-        return r;
+        usb_log("read", r);
+        return FP_IO_ERROR;
     }
     return done;
 }

@@ -166,7 +166,13 @@ static void note_cb(void *ctx, int n)
     if (!fn)
         return;
     hfp_event ev = { 0 };
-    if (n == FP_NOTE_NO_FINGER || n == FP_NOTE_REJECTS) ev.ev = HFP_EV_CALIBRATING;
+    if (n == FP_NOTE_NO_FINGER) {
+        ev.ev = HFP_EV_CALIBRATING;
+        ev.message = "no finger detected for a while - measuring the empty reader again";
+    } else if (n == FP_NOTE_REJECTS) {
+        ev.ev = HFP_EV_CALIBRATING;
+        ev.message = "touches didn't register as a finger - measuring the empty reader again";
+    }
     else if (n == FP_NOTE_FINGER_ON) { ev.ev = HFP_EV_LIFT; ev.message = "a finger is on the reader"; }
     else if (n == FP_NOTE_READY) ev.ev = HFP_EV_PLACE;
     else return;
@@ -313,7 +319,7 @@ int hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out, hfp_event_fn ev,
         return r;
     int n1 = (presses * 3 + 4) / 5;
     if (n1 < 1) n1 = 1;
-    int got = 0, tries = 0;
+    int got = 0, tries = 0, paused = 0;
     while (got < presses && tries < presses * 4) {
         uint8_t gray[FP_IMG_PX];
         int round = got < n1 ? 1 : 2;
@@ -340,6 +346,13 @@ int hfp_engine_enroll(hfp_engine *e, int presses, fp_tmpl *out, hfp_event_fn ev,
         if (got < presses)
             wait_lift(e, ev, ctx);
         if (e->cancel) { fp_tmpl_free(out); return HFP_E_CANCELLED; }
+        if (got == n1 && got < presses && !paused && e->pause) {
+            /* "Adjust Your Grip": wait until the person continues (or gives up) */
+            paused = 1;
+            emit(ev, ctx, HFP_EV_ADJUST, got, presses, 2, NULL);
+            int pr = e->pause(ctx);
+            if (pr) { fp_tmpl_free(out); return pr; }
+        }
     }
     if (got < presses) {
         fp_tmpl_free(out);
@@ -397,6 +410,7 @@ int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int trie
         }
         dump_image(e, "verify", gray, best);
         *score = best;                    /* also on a miss: how close it came */
+        e->last_score = best;
         if (bi >= 0 && best >= e->threshold) {
             int learned = 0;
             if (e->learn_min > 0 && best >= e->learn_min && best < e->dup_score) {
@@ -437,6 +451,15 @@ int hfp_engine_calibrate(hfp_engine *e, hfp_event_fn ev, void *ctx)
     memset(gray, 0, sizeof(gray));
     if (r == 0)
         save_base(e);
+    return r;
+}
+
+int hfp_engine_prepare_sleep(hfp_engine *e, int arm)
+{
+    int r = hfp_engine_begin(e);
+    if (r == 0 && fp_fdt_prepare_sleep(&e->io, &e->st, arm) != 0)
+        r = HFP_E_IO;
+    hfp_engine_end(e);
     return r;
 }
 

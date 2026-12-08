@@ -70,6 +70,7 @@ static int gave_up;           /* stop for this lock (no prints, no password, too
 static int no_match;
 static unsigned lock_gen;     /* increments on every lock / unlock */
 static int typed_fail;        /* typed the password but the screen stayed locked */
+static int transient;         /* errors in a row that are worth retrying (hiccup, after wake) */
 static int test_mode;         /* --type-test: type a sample into the focused app, no Return */
 
 /* wake + autofill (also only on q) */
@@ -540,12 +541,22 @@ handle_reply (xpc_object_t reply, unsigned gen)
   err = xpc_dictionary_get_string (reply, HFP_KEY_ERROR);
   if (!err)
     err = "?";
+  /* every reply is logged (a timeout only when it isn't the usual quiet minute) */
+  if (strcmp (err, HFP_ERR_TIMEOUT))
+    logf_ ("unlock request: %s (%s)", xpc_dictionary_get_string (reply, HFP_KEY_MESSAGE) ?: "", err);
   if (!strcmp (err, HFP_ERR_TIMEOUT))
-    start_unlock ();                       /* nobody touched it yet: keep waiting */
-  else if (!strcmp (err, HFP_ERR_FAILED))
-    retry_later (gen, 1);                  /* bad scans or a sensor hiccup: try again shortly */
-  else if (!strcmp (err, HFP_ERR_BUSY))
-    retry_later (gen, 3);
+    {
+      transient = 0;
+      start_unlock ();                     /* nobody touched it yet: keep waiting */
+    }
+  else if (!strcmp (err, HFP_ERR_FAILED) || !strcmp (err, HFP_ERR_NO_DEVICE) ||
+           !strcmp (err, HFP_ERR_BUSY))
+    {
+      /* a hiccup, the reader not back yet after wake, or busy: try again, a little slower
+       * each time (1 s .. 10 s). hfpd also says "reader-ready" when it's back. */
+      transient++;
+      retry_later (gen, transient < 5 ? 1 + transient / 2 : 10);
+    }
   else if (!strcmp (err, HFP_ERR_CANCELLED))
     {
       /* we cancelled because the screen was unlocked - or hfpd let go of the reader for
@@ -595,6 +606,7 @@ set_locked (int now_locked)
   locked = now_locked;
   lock_gen++;
   gave_up = 0;
+  transient = 0;
   no_match = 0;
   typed_fail = 0;
   logf_ ("screen %s", locked ? "locked - waiting for a finger" : "unlocked");
@@ -910,13 +922,26 @@ tick (void)
   if (locked)
     return;
 
-  /* dark display: wait for a touch (unless a prompt is being handled) */
+  /* dark display: wait for a touch (unless a prompt is being handled) - for the first 10
+   * minutes only, so the reader isn't kept busy all night when the Mac doesn't sleep */
   if (n % 3 == 0)
     {
+      static time_t dark_since;
       if (display_asleep ())
-        start_wake ();
-      else if (wake_in_flight && !af_in_flight && !in_flight)
-        send_cancel ();                 /* woke by itself: free the reader */
+        {
+          if (!dark_since)
+            dark_since = time (NULL);
+          if (time (NULL) - dark_since < 600)
+            start_wake ();
+          else if (wake_in_flight && !af_in_flight && !in_flight)
+            send_cancel ();
+        }
+      else
+        {
+          dark_since = 0;
+          if (wake_in_flight && !af_in_flight && !in_flight)
+            send_cancel ();             /* woke by itself: free the reader */
+        }
     }
 
   if (!autofill_on)
@@ -1054,6 +1079,19 @@ main (int argc, char **argv)
   q = dispatch_queue_create ("org.hackintoshfp.agent", DISPATCH_QUEUE_SERIAL);
   conn = xpc_connection_create_mach_service (HFP_SERVICE_NAME, q, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
   xpc_connection_set_event_handler (conn, ^(xpc_object_t ev) {
+    if (xpc_get_type (ev) == XPC_TYPE_DICTIONARY)
+      {
+        const char *e = xpc_dictionary_get_string (ev, HFP_KEY_EVENT);
+        if (e && !strcmp (e, HFP_EV_READY))
+          {
+            /* back from sleep with the reader ready: wait for a finger right away */
+            logf_ ("reader ready after wake%s", locked ? " - waiting for a finger" : "");
+            transient = 0;
+            if (locked && !in_flight && !gave_up)
+              start_unlock ();
+          }
+        return;
+      }
     if (ev == XPC_ERROR_CONNECTION_INTERRUPTED)
       {
         /* hfpd restarted: introduce ourselves again; if the screen is locked, wait again */

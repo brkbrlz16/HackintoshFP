@@ -179,6 +179,8 @@ static void handle(mock_dev *m, const uint8_t *f)
 static int m_write(void *ctx, const uint8_t *buf, size_t n)
 {
     mock_dev *m = ctx;
+    if (m->gone)
+        return FP_IO_ERROR;
     if (m->txlen + n > sizeof(m->tx))
         m->txlen = 0;
     memcpy(m->tx + m->txlen, buf, n);
@@ -199,6 +201,8 @@ static int m_read(void *ctx, uint8_t *buf, size_t cap, int tmo)
 {
     mock_dev *m = ctx;
     (void)tmo;
+    if (m->gone)
+        return FP_IO_ERROR;
     if (m->head == m->tail && m->stream_irq)
         mock_push_fdt(m, m->stream_irq);     /* a finger resting on the sensor */
     if (m->head == m->tail)

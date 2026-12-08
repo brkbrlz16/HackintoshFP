@@ -228,8 +228,10 @@ static int next_payload(fp_tls *tls, fp_io *io, struct acc *a,
         if (acc_take(a, out, outlen, cap))
             return 1;
         uint16_t flen = 0;
-        int r = fp_read_frame(io, frame, &flen, 200);
-        if (r < 0) { deadline -= 200; continue; }
+        int slice = deadline < 1000 ? deadline : 1000;
+        int r = fp_read_frame(io, frame, &flen, slice);
+        if (r == FP_IO_ERROR) return FP_IO_ERROR;    /* -> -3 for the callers, never -4 */
+        if (r < 0) { deadline -= slice; continue; }
         if (flen < 5)
             continue;
         if (tls && frame[0] == 0xB0) {
@@ -437,6 +439,7 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
             uint16_t plen = sizeof(pl);
             int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
             if (r == -4) return -4;
+            if (r == FP_IO_ERROR) return -3;
             if (r <= 0) { deadline -= 200; continue; }
             int irq = fdt_irq_status(pl, plen);
             if (irq < 0) continue;
@@ -499,6 +502,7 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         uint16_t dl = sizeof(pl);
         int d = next_payload(tls, io, ap, pl, &dl, sizeof(pl), 30);
         if (d == -4) return -4;
+        if (d == FP_IO_ERROR) return -3;
         if (d <= 0) break;
     }
     ap->len = 0;
@@ -506,9 +510,11 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     int img_req = 0;
     while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
-        int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), 200);
+        /* waiting for a finger: one read a second (cancel still answered within a second) */
+        int slice = img_req ? 200 : 1000;
+        int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), slice);
         if (r < 0) return r == -4 ? -4 : -3;
-        if (r == 0) { deadline -= 200; continue; }
+        if (r == 0) { deadline -= slice; continue; }
 
         int irq = fdt_irq_status(pl, plen);
         if (irq >= 0) {
@@ -604,6 +610,19 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     }
 }
 
+int fp_fdt_prepare_sleep(fp_io *io, fp_sensor_state *st, int arm)
+{
+    fdt_acc.len = 0;
+    if (arm) {
+        arm_fdt_down(io, st);
+        return 0;
+    }
+    static const uint8_t rst[2] = { 1, 20 };
+    uint8_t rr[16];
+    uint16_t rrl = sizeof(rr);
+    return fp_cmd_wait(io, FP_CMD_RESET_SENSOR, rst, 2, rr, &rrl, 1000) == 0 ? 0 : -1;
+}
+
 int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms)
 {
     static uint8_t pl[3 + 0x6C00];
@@ -611,9 +630,9 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
     long hard_end = mono_ms() + deadline;
     while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
-        int r = next_payload(tls, io, &fdt_acc, pl, &plen, sizeof(pl), 200);
+        int r = next_payload(tls, io, &fdt_acc, pl, &plen, sizeof(pl), 1000);
         if (r < 0) return r == -4 ? -4 : -3;
-        if (r == 0) { deadline -= 200; continue; }
+        if (r == 0) { deadline -= 1000; continue; }
         int irq = fdt_irq_status(pl, plen);
         if (irq < 0)
             continue;              /* stray image/ack frame: ignore */

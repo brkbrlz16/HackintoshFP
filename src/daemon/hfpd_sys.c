@@ -12,6 +12,8 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/usb/IOUSBLib.h>
 #include <security/pam_appl.h>
 #include "hfpd_sys.h"
 
@@ -180,4 +182,68 @@ int hfp_power_watch(dispatch_queue_t queue, hfp_power_fn fn)
         return -1;
     IONotificationPortSetDispatchQueue(port, queue);
     return 0;
+}
+
+
+/* ---------------------------------------------------------------- the reader's USB power */
+
+static io_service_t find_reader(void)
+{
+    CFMutableDictionaryRef m = IOServiceMatching("IOUSBHostDevice");
+    if (!m)
+        return IO_OBJECT_NULL;
+    int vid = 0x27c6, pid = 0x5125;
+    CFNumberRef v = CFNumberCreate(NULL, kCFNumberIntType, &vid);
+    CFNumberRef p = CFNumberCreate(NULL, kCFNumberIntType, &pid);
+    CFDictionarySetValue(m, CFSTR("idVendor"), v);
+    CFDictionarySetValue(m, CFSTR("idProduct"), p);
+    CFRelease(v);
+    CFRelease(p);
+    return IOServiceGetMatchingService(kIOMainPortDefault, m);   /* consumes m */
+}
+
+int hfp_usb_power_state(void)
+{
+    io_service_t dev = find_reader();
+    int state = -1;
+    if (!dev)
+        return -1;
+    CFTypeRef pm = IORegistryEntryCreateCFProperty(dev, CFSTR("IOPowerManagement"), NULL, 0);
+    if (pm && CFGetTypeID(pm) == CFDictionaryGetTypeID()) {
+        CFTypeRef cur = CFDictionaryGetValue((CFDictionaryRef)pm, CFSTR("CurrentPowerState"));
+        if (cur && CFGetTypeID(cur) == CFNumberGetTypeID())
+            CFNumberGetValue((CFNumberRef)cur, kCFNumberIntType, &state);
+    }
+    if (pm)
+        CFRelease(pm);
+    IOObjectRelease(dev);
+    return state;
+}
+
+int hfp_usb_suspend(int suspend)
+{
+    io_service_t dev = find_reader();
+    IOCFPlugInInterface **plug = NULL;
+    IOUSBDeviceInterface182 **usb = NULL;
+    SInt32 score = 0;
+    int r;
+    if (!dev)
+        return -1;
+    kern_return_t kr = IOCreatePlugInInterfaceForService(dev, kIOUSBDeviceUserClientTypeID,
+                                                         kIOCFPlugInInterfaceID, &plug, &score);
+    IOObjectRelease(dev);
+    if (kr != KERN_SUCCESS || !plug)
+        return -2;
+    HRESULT hr = (*plug)->QueryInterface(plug, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID182),
+                                         (LPVOID *)&usb);
+    (*plug)->Release(plug);
+    if (hr || !usb)
+        return -3;
+    r = (*usb)->USBDeviceOpen(usb);
+    if (r == kIOReturnSuccess) {
+        r = (*usb)->USBDeviceSuspend(usb, suspend ? true : false);
+        (*usb)->USBDeviceClose(usb);
+    }
+    (*usb)->Release(usb);
+    return r == kIOReturnSuccess ? 0 : -4;
 }

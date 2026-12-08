@@ -62,6 +62,10 @@ typedef struct hfp_engine {
     volatile int cancel;
     char       err[200];
     int        calib_wait_ms;  /* hfp_engine_calibrate: time to lift a finger first (tests: 0) */
+    /* enroll: called once between the two rounds (after an "adjust" event); returns 0 to go
+     * on, or HFP_E_* to stop. NULL: no pause. */
+    int      (*pause)(void *ctx);
+    int        last_score;     /* verify: the best score of the last press (for logging misses) */
     char       dump_dir[200];  /* non-empty: save every captured image there (PGM) for debugging */
     unsigned   dump_seq;
 } hfp_engine;
@@ -95,6 +99,10 @@ int  hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int tri
 /* Recalibrate: forget the saved calibration, wait calib_wait_ms for the finger to be off,
  * measure the empty reader, then one touch confirms it (and saves it). HFP_E_* */
 int  hfp_engine_calibrate(hfp_engine *e, hfp_event_fn ev, void *ctx);
+
+/* Before system sleep: open the reader if needed, leave finger detection armed (arm = 1: a
+ * touch wakes the Mac) or reset it to idle (arm = 0), then close. HFP_E_* */
+int  hfp_engine_prepare_sleep(hfp_engine *e, int arm);
 
 /* Wait for any touch (no matching): to wake a dark display. HFP_E_* */
 int  hfp_engine_wait_touch(hfp_engine *e, int timeout_s, hfp_event_fn ev, void *ctx);
