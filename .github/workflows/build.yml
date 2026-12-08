@@ -170,6 +170,12 @@ jobs:
           fi
           hfpctl set unlock off
 
+          # wake by touch (a whole-Mac switch)
+          sudo hfpctl set wake-touch on
+          hfpctl settings | grep -q '^wake from sleep by touch.*: on'
+          sudo hfpctl set wake-touch off
+          hfpctl settings | grep -q '^wake from sleep by touch.*: off'
+
           # doctor / debug / calibrate (no reader here)
           hfpctl doctor || true
           hfpctl doctor | grep -q 'service'
