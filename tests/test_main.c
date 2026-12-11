@@ -1293,6 +1293,14 @@ static void test_engine(void)
     /* the factory data read fails at a session start: the values from earlier stand in */
     g_em.otp_fail_count = 3;
     CHECK(hfp_engine_begin(&e) == 0 && e.otp_ok && e.otp_len == 64 && e.have_good);
+    /* 0.14.5: the startup check can write a fresh key even when the reader is already ours */
+    { int rep = 0, w0 = g_em.writes;
+      CHECK(hfp_engine_repair(&e, &rep) == 0 && rep == 0 && g_em.writes == w0);
+      e.force_pair = 1;
+      CHECK(hfp_engine_repair(&e, &rep) == 0 && rep == 1 && g_em.writes == w0 + 1);
+      e.force_pair = 0;
+      CHECK(hfp_engine_repair(&e, &rep) == 0 && rep == 0 && g_em.writes == w0 + 1); }
+    CHECK(hfp_engine_begin(&e) == 0);
 
     /* the reader vanishes mid-wait (USB reset, wake): an I/O error, never "cancelled" */
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;

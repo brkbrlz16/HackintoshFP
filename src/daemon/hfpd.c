@@ -2339,15 +2339,53 @@ static void on_power(int waking)
 }
 
 /* At startup the reader may still be enumerating; Windows may have re-paired it. */
+/* 0.14.5: after macOS shuts down or restarts, the reader feels touches but sends no pictures
+ * until it gets a fresh pairing key (Windows writes one on every boot, which is why booting it
+ * cured this). So once per boot, at startup, hfpd writes a fresh key too. The boot it was done
+ * for is kept in BOOT_FILE (kern.boottime), so restarting hfpd alone doesn't do it again. */
+#define BOOT_FILE HFP_HOME "/paired-boot"
+
+static long long boot_time(void)
+{
+    return (long long)hfp_boot_time();
+}
+
+static int paired_this_boot(void)
+{
+    long long bt = boot_time(), saved = 0;
+    FILE *f = fopen(BOOT_FILE, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%lld", &saved) != 1) saved = 0;
+    fclose(f);
+    return bt && saved == bt;
+}
+
+static void mark_paired_this_boot(void)
+{
+    long long bt = boot_time();
+    FILE *f = bt ? fopen(BOOT_FILE, "w") : NULL;
+    if (!f)
+        return;
+    fprintf(f, "%lld\n", bt);
+    fclose(f);
+}
+
 static void startup_repair(int attempt)
 {
     dispatch_async(q_sensor, ^{
         int rep = 0;
+        int fresh = !paired_this_boot();
+        g_engine.force_pair = fresh;
         int r = hfp_engine_repair(&g_engine, &rep);
+        g_engine.force_pair = 0;
         g_device_ok = r == HFP_E_NO_DEVICE ? 0 : 1;
         g_paired = r == 0;
         if (r == 0) {
-            logf_(rep ? "startup: reader re-paired to macOS" : "startup: reader already paired to macOS");
+            if (fresh && rep)
+                mark_paired_this_boot();
+            logf_(fresh && rep ? "startup: wrote a fresh pairing key for this boot (as Windows does)" :
+                  rep ? "startup: reader re-paired to macOS" : "startup: reader already paired to macOS");
             schedule_idle_close();
         } else if (attempt < 6) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), q_main, ^{

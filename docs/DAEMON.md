@@ -246,7 +246,13 @@ chip ID and factory data, which the saved calibration is filed under, are read
 with retries; if a read still fails (it can right after a wake), the values from
 earlier in the same run stand in, and nothing is saved without them.
 
-If the reader stops sending pictures - it still feels touches and answers, but
+After macOS shuts down or restarts, the reader feels touches but sends no
+pictures until it gets a fresh pairing key (Windows writes one on every boot).
+So once per boot, at startup, the service writes a fresh key as well
+("startup: wrote a fresh pairing key for this boot"); restarting the service
+alone doesn't repeat it. Fingerprints aren't affected: they're kept on the Mac.
+
+If the reader stops sending pictures anyway - it still feels touches and answers, but
 every picture request goes unanswered (seen after a shutdown; booting Windows
 cured it, as it re-pairs the reader) - the service asks once more, then writes a
 fresh pairing key, as after every Windows boot, and carries on with the same
