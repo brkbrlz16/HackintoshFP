@@ -15,7 +15,7 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 4. Lock screen and admin dialogs | done |
 | 4b. Switches for the pane, lock-screen message, wake on a dark display, macOS password prompts, Touch ID-style panel for admin requests and sudo, `hfpctl doctor` / `calibrate` / `debug` (0.13) | done |
 | 5. Fingerprint & Password pane + admin panel: the **HackintoshFPGUI** repo, its own installer | done |
-| 6. USB suspend while unused (default on), wake by touch that unlocks with the waking finger, `hfpctl pause` / `resume`, an uninstaller that removes everything (0.14.1) | **this build** |
+| 6. USB suspend while unused (default on), wake by touch that unlocks with the waking finger, `hfpctl pause` / `resume`, an uninstaller that removes everything (0.14.1-0.14.2) | **this build** |
 
 ## The reader
 
@@ -40,14 +40,14 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 GitHub Actions builds on `macos-26-intel` (see `.github/workflows/build.yml`)
 and uploads the tools (`hackintoshfp-macos-x86_64`) and the service installer
 (`hackintoshfp-daemon-pkg`). libusb, OpenSSL and OpenCV are linked
-statically, so the binaries need nothing from Homebrew. OpenCV comes from
-`scripts/build-deps.sh`: a small static build of the four modules the matcher
-uses (core, imgproc, features2d, flann), cached between CI runs - Homebrew no
-longer builds Intel bottles, and its `opencv@4` would compile dozens of
-libraries from source.
+statically, so the binaries need nothing from Homebrew. All three come from
+`scripts/build-deps.sh` (OpenCV: only the four modules the matcher uses - core,
+imgproc, features2d, flann), cached between CI runs: Homebrew no longer builds
+Intel bottles, so `brew install` compiles from source every time.
 
-Locally on a Mac: `brew install libusb openssl@3 && make && make test`; for
-the service too: `bash scripts/build-deps.sh && make pkg`.
+Locally on a Mac: `bash scripts/build-deps.sh && make && make test && make pkg`
+(the Makefile uses `deps/` when it's there, else Homebrew's libusb, openssl@3
+and opencv@4).
 
 `make test` runs the protocol code against a simulated reader: frame
 encoding against captured frames, the read-only allowlist, the key envelope

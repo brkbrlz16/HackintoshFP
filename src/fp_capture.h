@@ -78,12 +78,12 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
  * out (finger still down or event missed), <0 other errors. */
 int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_ms);
 
-/* Wait for a finger by taking pictures (not the reader's finger detection), for up to tmo_ms.
- * For the first seconds after a touch woke the Mac. *need_lift: the caller's flag; a finger is
- * only taken once it was seen gone after the previous capture. 0 ok (image in img16), -2 none,
- * -3 I/O, -4 cancelled, -1 no calibration image to compare with. */
+/* Take pictures (not the reader's finger detection) until one isn't clearly an empty reader,
+ * for up to tmo_ms - for the first seconds after a touch woke the Mac. 0 = a picture to try
+ * matching (img16), -5 the reader is empty, -2 time's up, -3 I/O, -4 cancelled, -1 no
+ * calibration image to compare with. */
 int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
-                           uint8_t *img16, uint16_t *size, int tmo_ms, int *need_lift);
+                           uint8_t *img16, uint16_t *size, int tmo_ms);
 
 /* Frames received from the reader so far (diagnostics: a reader that sends nothing at all). */
 extern unsigned fp_capture_frames;

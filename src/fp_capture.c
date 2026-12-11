@@ -616,10 +616,11 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
 /* Look for a finger by taking pictures, without the reader's finger detection: right after a
  * touch woke the Mac the reader's own detection may not report (the finger that woke it is
  * already there, or the detection is still in the state the touch left it in). A picture
- * always answers. *need_lift: a finger must be seen gone first (after the last poll capture),
- * so one resting finger isn't taken again and again. */
+ * always answers. Anything that isn't clearly an empty reader is handed back: the comparison
+ * with the empty reader measured before the sleep isn't reliable right after it (the reader
+ * often reads "brighter" then), so the caller simply tries to match it. */
 int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
-                           uint8_t *img16, uint16_t *size, int tmo_ms, int *need_lift)
+                           uint8_t *img16, uint16_t *size, int tmo_ms)
 {
     if (!st->img_base_valid)
         return -1;                     /* nothing to compare a picture with */
@@ -634,13 +635,10 @@ int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         if (r == -3) return -3;
         if (r == 0 && sz == FP_IMG16_BYTES) {
             int v = fp_fdt_check_finger(st, img16);
-            if (v == 1 && !*need_lift) {
-                *size = sz;
-                *need_lift = 1;
-                return 0;
-            }
-            if (v == 0 || v == 2)
-                *need_lift = 0;        /* nothing on the reader now */
+            if (v == 2)
+                return -5;             /* the reader is empty */
+            *size = sz;
+            return 0;                  /* a finger, or maybe one: try it */
         }
         pause_ms(io, 120);
     }

@@ -302,9 +302,26 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
     if (e->poll_until_ms && start < e->poll_until_ms) {
         long win = e->poll_until_ms - start;
         if (win > total_ms) win = total_ms;
-        r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win, &e->poll_need_lift);
-        if (r == 0) e->polled = 1;
-        if (r == -1 || now_ms() >= e->poll_until_ms) e->poll_until_ms = 0;   /* window over */
+        r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win);
+        if (r == 0) {
+            e->polled = 1;
+        } else if (r == -5 || r == -2) {
+            /* the reader is empty, or the window is over without a match: measure the empty
+             * reader again now - after a touch-wake its finger detection keeps using the old
+             * measurement and can stay silent until it's redone (it waits while a finger is
+             * still on the reader) */
+            e->poll_until_ms = 0;
+            if (!e->cancel) {
+                void *p3[3] = { NULL, NULL, NULL };
+                int rr = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, p3);
+                if (rr == -4 || e->cancel) return HFP_E_CANCELLED;
+                if (rr == -3) return HFP_E_IO;
+                if (rr == 0) e->recal_after_wake = 1;
+            }
+            r = -2;
+        } else if (r == -1) {
+            e->poll_until_ms = 0;
+        }
         total_ms -= (int)(now_ms() - start);
     }
     if (r != 0 && r != -3 && r != -4 && !e->cancel) {
@@ -433,6 +450,11 @@ int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int trie
         dump_image(e, "verify", gray, best);
         *score = best;                    /* also on a miss: how close it came */
         e->last_score = best;
+        if (e->polled && !(bi >= 0 && best >= e->threshold) && e->poll_until_ms &&
+            now_ms() < e->poll_until_ms) {
+            a--;            /* a picture from the touch-wake window: try the next one quietly */
+            continue;       /* (no miss counted, no sound: the finger may still be settling) */
+        }
         if (bi >= 0 && best >= e->threshold) {
             int learned = 0;
             if (e->learn_min > 0 && best >= e->learn_min && best < e->dup_score) {
@@ -474,6 +496,13 @@ int hfp_engine_calibrate(hfp_engine *e, hfp_event_fn ev, void *ctx)
     if (r == 0)
         save_base(e);
     return r;
+}
+
+void hfp_engine_idle(hfp_engine *e)
+{
+    if (e->open)
+        fp_fdt_prepare_sleep(&e->io, &e->st, 0);
+    hfp_engine_end(e);
 }
 
 int hfp_engine_prepare_sleep(hfp_engine *e, int arm)

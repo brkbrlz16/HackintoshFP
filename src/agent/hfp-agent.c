@@ -72,6 +72,7 @@ static int no_match;
 static unsigned lock_gen;     /* increments on every lock / unlock */
 static int typed_fail;        /* typed the password but the screen stayed locked */
 static int transient;         /* errors in a row that are worth retrying (hiccup, after wake) */
+static int said_sleeping;     /* "Mac asleep" logged for this lock */
 static int test_mode;         /* --type-test: type a sample into the focused app, no Return */
 
 /* wake + autofill (also only on q) */
@@ -123,7 +124,7 @@ logf_ (const char *fmt, ...)
 /* typing                                                                                      */
 
 static void
-post_key (CGEventSourceRef src, CGKeyCode code, CGEventFlags flags)
+post_key_us (CGEventSourceRef src, CGKeyCode code, CGEventFlags flags, useconds_t gap)
 {
   int down;
 
@@ -136,8 +137,14 @@ post_key (CGEventSourceRef src, CGKeyCode code, CGEventFlags flags)
       CGEventSetFlags (ev, flags);
       CGEventPost (kCGHIDEventTap, ev);
       CFRelease (ev);
-      usleep (12000);
+      usleep (gap);
     }
+}
+
+static void
+post_key (CGEventSourceRef src, CGKeyCode code, CGEventFlags flags)
+{
+  post_key_us (src, code, flags, 12000);
 }
 
 /* Wake the display the way a person's key press would. */
@@ -389,7 +396,7 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
       if (was_asleep)
         logf_ ("display was dark - woke it (%s after %d ms)",
                CGDisplayIsAsleep (CGMainDisplayID ()) ? "STILL DARK" : "on", waited);
-      usleep (was_asleep ? 1500000 : 800000);
+      usleep (was_asleep ? 1500000 : 500000);
     }
   else
     {
@@ -411,11 +418,26 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
     }
 
   t_typing = mono_ms ();
-  /* Clear anything already in the field (not in test mode). */
+  /* Clear anything already in the field (not in test mode): select all and delete, then a few
+   * quick backspaces in case select-all isn't supported there. (0.14.1 sent 32 slow
+   * backspaces: most of a second.) */
   if (target != TARGET_TEST)
-    for (i = 0; i < 32; i++)
-      post_key (src, KEY_BACKSPACE, 0);
-  usleep (100000);
+    {
+      /* the key that gives "a" on this layout (Command shortcuts follow the layout) */
+      int ka = keymap_find (map, 'a');
+
+      if (ka >= 0 && map->e[ka].flags == 0)
+        {
+          post_key_us (src, map->e[ka].code, kCGEventFlagMaskCommand, 6000);
+          post_key_us (src, KEY_BACKSPACE, 0, 6000);
+          for (i = 0; i < 8; i++)
+            post_key_us (src, KEY_BACKSPACE, 0, 4000);
+        }
+      else
+        for (i = 0; i < 32; i++)
+          post_key_us (src, KEY_BACKSPACE, 0, 4000);
+    }
+  usleep (60000);
 
   for (i = 0; i < len; i++)
     {
@@ -433,7 +455,7 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
       else
         post_char (src, map, &units[i], 1, &unmapped);
     }
-  usleep (100000);
+  usleep (60000);
   if (!STILL_LOCKED ())
     aborted = 1;
   else if (target != TARGET_TEST)
@@ -559,7 +581,19 @@ handle_reply (xpc_object_t reply, unsigned gen)
   err = xpc_dictionary_get_string (reply, HFP_KEY_ERROR);
   if (!err)
     err = "?";
-  /* every reply is logged (a timeout only when it isn't the usual quiet minute) */
+  /* every reply is logged (not a timeout - the usual quiet minute - nor "asleep" after the
+   * first time per lock) */
+  if (!strcmp (err, HFP_ERR_SLEEPING))
+    {
+      /* the Mac is going to sleep or waking up: hfpd says "reader-ready" when it's back. Ask
+       * again only in a minute, in case that message is missed. */
+      if (!said_sleeping)
+        logf_ ("Mac asleep - waiting for the reader to come back");
+      said_sleeping = 1;
+      transient = 0;
+      retry_later (gen, 60);
+      return;
+    }
   if (strcmp (err, HFP_ERR_TIMEOUT))
     logf_ ("unlock request: %s (%s)", xpc_dictionary_get_string (reply, HFP_KEY_MESSAGE) ?: "", err);
   if (!strcmp (err, HFP_ERR_TIMEOUT))
@@ -626,6 +660,7 @@ set_locked (int now_locked)
   gave_up = 0;
   transient = 0;
   no_match = 0;
+  said_sleeping = 0;
   typed_fail = 0;
   if (!locked && typed_ms && mono_ms () - typed_ms < 30000)
     logf_ ("screen unlocked, %.1f s after the password was typed", (mono_ms () - typed_ms) / 1000.0);
@@ -1113,6 +1148,7 @@ main (int argc, char **argv)
             /* back from sleep with the reader ready: wait for a finger right away */
             logf_ ("reader ready after wake%s", locked ? " - waiting for a finger" : "");
             transient = 0;
+            said_sleeping = 0;
             if (locked && !in_flight && !gave_up)
               start_unlock ();
           }

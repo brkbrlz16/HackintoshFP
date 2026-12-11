@@ -221,10 +221,12 @@ With **wake by touch** on, the reader is left watching for a finger when the Mac
 sleeps, so a touch wakes it (a background "DarkWake" that macOS, or a helper
 such as wakeupscr, turns into a full wake). For the first 15 seconds after such
 a wake, the service looks for a finger by taking pictures rather than relying on
-the reader's finger detection (which can stay in the state the waking touch left
-it in): a finger still resting on the reader unlocks straight away, like Touch
-ID. Off (the default), the reader is put to idle before sleep and can't wake the
-Mac.
+the reader's finger detection: keep your finger on the reader and it unlocks,
+like Touch ID - pictures taken while the finger settles are tried quietly (no
+miss counted, no alert sound) until one matches. As soon as the reader is empty,
+or after the 15 seconds, the empty reader is measured again, so its own finger
+detection works for the next touch. Off (the default), the reader is put to idle
+before sleep and can't wake the Mac.
 
 If the reader ever feels nothing for a long while, even after measuring itself
 again, the service reconnects it (USB, sensor set-up, encryption) before it
@@ -237,7 +239,10 @@ display, for the first 10 minutes of darkness.
 
 The reader is the only device on its USB controller (XHC1 on the MateBook). Five
 seconds after it was last used - and after startup and every wake - the service
-lets go of it and suspends its USB device; the controller then suspends with it.
+puts the sensor to idle (so a touch or noise can't wake its USB port), lets go
+of it and suspends its USB device; the controller then suspends with it. If the
+reader is found powered while nothing has used it for 10 seconds, it's
+suspended again.
 The next request (the lock screen, sudo, an admin dialog) resumes it first, in
 about 50 ms. While the screen is locked the reader is waiting for your finger,
 so it's on then.
@@ -247,7 +252,8 @@ hfpctl doctor                    # "USB suspend: on: suspended N min (N%) of the
 sudo hfpctl set usb-suspend off  # keep the reader powered (on is the default)
 ```
 Only interface 1 of the reader is used. Interface 0 is left to any macOS driver
-holding it (taking it would re-enumerate the whole device).
+holding it (taking it would re-enumerate the whole device). The reader still
+gets a new IORegistry ID after every sleep: macOS powers its port off on wake.
 
 ## When something's off
 

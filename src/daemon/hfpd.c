@@ -109,6 +109,7 @@ typedef struct op {
 } op;
 
 static op *g_busy;                            /* main queue */
+static volatile time_t g_last_use;            /* when an operation last ended (time(NULL)) */
 static xpc_connection_t g_prompt_conn;        /* main queue: the GUI's prompt app, if running */
 extern char **environ;
 static unsigned g_op_gen;                     /* main queue */
@@ -605,7 +606,7 @@ static void schedule_idle_close(void)
             return;
         int was_open = g_engine.open;
         if (was_open)
-            hfp_engine_end(&g_engine);
+            hfp_engine_idle(&g_engine);    /* not watching for a finger: it can't wake itself */
         int susp = usb_suspend_now("idle");
         if (was_open)
             logf_("idle: reader released%s", susp ? " and suspended" : "");
@@ -977,6 +978,11 @@ static void run_op(op *o)
                   op_name(o->kind), (hfp_engine_now_ms() - t_wait) / 1000, fp_capture_frames - frames0);
         }
     }
+    if (g_engine.recal_after_wake) {
+        g_engine.recal_after_wake = 0;
+        logf_("%s: touch-wake window over - measured the empty reader again", op_name(o->kind));
+    }
+    g_last_use = time(NULL);
     g_device_ok = g_engine.open ? 1 : (r == HFP_E_NO_DEVICE ? 0 : g_device_ok);
     if (r == HFP_E_IO || r == HFP_E_TLS || r == HFP_E_PAIRING || r == HFP_E_NO_DEVICE) {
         hfp_engine_end(&g_engine);                     /* start clean next time */
@@ -1354,7 +1360,11 @@ static void do_unlock(xpc_connection_t c, xpc_object_t req)
         reply_pw_required(c, req, st);
         return;
     }
-    if (g_busy || SLEEPING()) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
+    if (SLEEPING()) {      /* the agent waits for "reader-ready" instead of asking again */
+        reply_error(c, req, HFP_ERR_SLEEPING, "the Mac is asleep or just waking up");
+        return;
+    }
+    if (g_busy) { reply_error(c, req, HFP_ERR_BUSY, "the reader is busy"); return; }
     op *o = calloc(1, sizeof(*o));
     if (!o) { reply_error(c, req, HFP_ERR_FAILED, "out of memory"); return; }
     o->kind = OP_UNLOCK;
@@ -2119,6 +2129,19 @@ static void usage_tick(void)
     if (++n % 5 == 0 && !g_engine.open) {
         int ps = hfp_usb_power_state();
         if (ps >= 0 && ps < 2) g_susp[m] = (unsigned short)(g_susp[m] + 5 > 60 ? 60 : g_susp[m] + 5);
+        /* Powered, yet nothing has used it for a while: it woke up by itself (or a suspend
+         * didn't take). Suspend it again. */
+        if (ps == 2 && !g_busy && !g_sleeping && usb_suspend_on() &&
+            time(NULL) - g_last_use > 10)
+            dispatch_async(q_sensor, ^{
+                static time_t said;
+                if (g_engine.open || g_busy) return;
+                if (usb_suspend_now("re-suspend") && time(NULL) - said > 600) {
+                    said = time(NULL);
+                    logf_("the reader was powered while unused - suspended it again "
+                          "(said at most every 10 min)");
+                }
+            });
     }
 }
 
@@ -2282,7 +2305,6 @@ static void on_power(int waking)
          * finger by taking pictures - which also lets the finger that woke the Mac unlock it. */
         if (armed && r == 0) {
             g_engine.poll_until_ms = hfp_engine_now_ms() + 15000;
-            g_engine.poll_need_lift = 0;
         }
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);

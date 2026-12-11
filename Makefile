@@ -4,7 +4,8 @@
 #   make         build build/fpprobe and build/fppair (no OpenCV needed)
 #   make test    build and run the tests against a simulated reader
 #   make fpmatch build build/fpmatch (enroll/verify) - needs OpenCV 4
-#                (Homebrew's opencv@4, or a small static one: bash scripts/build-deps.sh)
+#                (Homebrew's opencv@4, or a small static one: bash scripts/build-deps.sh,
+#                which also builds libusb and OpenSSL - used instead of Homebrew's when there)
 #   make daemon  build build/hfpd, hfpctl, pam_hfp.so, hfp-pamcheck (macOS, OpenCV 4)
 #   make pkg     daemon + scripts/build-pkg.sh -> build/HackintoshFP-daemon.pkg
 #   make clean
@@ -34,9 +35,9 @@ HEADERS := $(wildcard src/*.h src/sigfm/*.h src/daemon/*.h tests/*.h)
 UNAME := $(shell uname -s)
 
 ifeq ($(UNAME),Darwin)
-  # Homebrew dependencies
-  LIBUSB_PREFIX ?= $(shell brew --prefix libusb 2>/dev/null)
-  OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null)
+  # libusb and OpenSSL (static): from scripts/build-deps.sh (deps/) when built, else Homebrew
+  LIBUSB_PREFIX ?= $(if $(wildcard deps/libusb/lib/libusb-1.0.a),$(CURDIR)/deps/libusb,$(shell brew --prefix libusb 2>/dev/null))
+  OPENSSL_PREFIX ?= $(if $(wildcard deps/openssl/lib/libssl.a),$(CURDIR)/deps/openssl,$(shell brew --prefix openssl@3 2>/dev/null))
   USB_CFLAGS := -I$(LIBUSB_PREFIX)/include/libusb-1.0
   CRYPTO_CFLAGS := -I$(OPENSSL_PREFIX)/include
 

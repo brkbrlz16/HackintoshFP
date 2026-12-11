@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.14.1"
+#define HFP_VERSION        "0.14.2"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -195,6 +195,7 @@
 #define HFP_ERR_BAD_REQUEST       "bad-request"
 #define HFP_ERR_PERMISSION        "permission"
 #define HFP_ERR_BUSY              "busy"
+#define HFP_ERR_SLEEPING          "sleeping"          /* unlock: the Mac is asleep / just waking: wait for reader-ready */
 #define HFP_ERR_NO_DEVICE         "no-device"
 #define HFP_ERR_NOT_FOUND         "not-found"
 #define HFP_ERR_NO_PRINTS         "no-prints"

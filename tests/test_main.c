@@ -1204,33 +1204,31 @@ static void test_engine(void)
     { int vr = hfp_engine_verify(&e, c, 2, 3, 3, ev_count, fail_cb, NULL, &match, &score); if (vr != HFP_E_TIMEOUT) fprintf(stderr, "verify -> %d\n", vr); CHECK(vr == HFP_E_TIMEOUT); }
     CHECK(now_ms() - t0 < 6000);
 
-    /* 0.14.1, after a touch woke the Mac: the reader's finger detection says nothing (stuck),
-     * but a picture shows the finger resting on it - it counts, once */
+    /* after a touch woke the Mac (0.14.1/0.14.2): the reader's finger detection says nothing,
+     * but a picture shows the finger resting on it - it unlocks without lifting */
     g_em.down_on_arm = 0; g_em.down_every_arm = 0;
     g_em.finger_resting = 1;
     e.press_quiet_ms = 500;
     e.poll_until_ms = hfp_engine_now_ms() + 3000;
-    e.poll_need_lift = 0;
     t0 = now_ms();
     { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
       if (vr != 0) fprintf(stderr, "poll verify -> %d\n", vr);
-      CHECK(vr == 0 && match == 1 && e.polled && e.poll_need_lift == 1); }
+      CHECK(vr == 0 && match == 1 && e.polled); }
     CHECK(now_ms() - t0 < 1500);
-    /* the same finger still resting: not taken again (it must be lifted first) */
-    { int vr = hfp_engine_verify(&e, c, 2, 2, 1, ev_count, fail_cb, NULL, &match, &score);
-      CHECK(vr == HFP_E_TIMEOUT); }
-    /* lifted, then put down again within the window: taken */
-    g_em.finger_resting = 0;
-    e.poll_until_ms = hfp_engine_now_ms() + 3000;
-    { int vr = hfp_engine_verify(&e, c, 2, 1, 1, ev_count, fail_cb, NULL, &match, &score);
-      CHECK(vr == HFP_E_TIMEOUT && e.poll_need_lift == 0); }
-    g_em.finger_resting = 1;
+    /* still resting, window still open: it matches again (no lifting needed) */
     { int vr = hfp_engine_verify(&e, c, 2, 3, 1, ev_count, fail_cb, NULL, &match, &score);
       CHECK(vr == 0 && e.polled); }
-    /* after the window: back to the reader's own finger detection */
+    /* the reader is empty: the window ends at once, the empty reader is measured again, and
+     * the reader's own finger detection takes over */
     g_em.finger_resting = 0;
-    e.poll_until_ms = 0;
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;
+    e.poll_until_ms = hfp_engine_now_ms() + 3000;
+    e.recal_after_wake = 0;
+    { int vr = hfp_engine_verify(&e, c, 2, 8, 1, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != 0) fprintf(stderr, "after-window verify -> %d\n", vr);
+      CHECK(vr == 0 && !e.polled && e.poll_until_ms == 0 && e.recal_after_wake == 1); }
+    /* after the window: the reader's own finger detection */
+    e.poll_until_ms = 0;
     { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
       CHECK(vr == 0 && !e.polled); }
     /* nothing felt for long: the operation counts the re-measuring (hfpd reconnects then) */
