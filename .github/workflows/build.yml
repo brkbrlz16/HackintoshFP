@@ -12,6 +12,9 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
+      # OpenCV: our own small static build (scripts/build-deps.sh), not Homebrew's opencv@4 -
+      # Homebrew builds no Intel bottles any more, and opencv@4 pulls in dozens of libraries
+      OPENCV_PREFIX: ${{ github.workspace }}/deps/opencv
 
     steps:
       - name: Checkout
@@ -19,35 +22,50 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install libusb openssl@3 opencv@4 dylibbundler
+          # small ones only (static libraries are used); OpenCV is built below
+          brew install libusb openssl@3
+
+      - name: Restore OpenCV from the cache
+        id: opencv-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: deps/opencv
+          key: opencv-4.12.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
+
+      - name: Build OpenCV (core, imgproc, features2d, flann; static - only when not cached)
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          cmake --version
+          bash scripts/build-deps.sh
+
+      - name: Save OpenCV to the cache (right away, even if a later step fails)
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: deps/opencv
+          key: opencv-4.12.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
 
       - name: Verify dependencies
         run: |
-          echo "Architecture:"
-          uname -m
+          echo "Architecture: $(uname -m)"
+          echo "libusb: $(brew --prefix libusb)"
+          echo "OpenSSL: $(brew --prefix openssl@3)"
+          test -f "$(brew --prefix libusb)/lib/libusb-1.0.a"
+          test -f "$(brew --prefix openssl@3)/lib/libssl.a"
+          test -f "$(brew --prefix openssl@3)/lib/libcrypto.a"
 
-          echo "Homebrew prefix:"
-          brew --prefix
-
-          echo "OpenCV 4 prefix:"
-          brew --prefix opencv@4
-
-          echo "OpenCV version:"
-          grep -E '#define CV_VERSION ' \
-            "$(brew --prefix opencv@4)/include/opencv4/opencv2/core/version.hpp" \
-            || true
-
-          echo "OpenCV libraries:"
-          ls -la "$(brew --prefix opencv@4)/lib/" | grep opencv
-
-          echo "Required modules:"
+          echo "OpenCV: $OPENCV_PREFIX"
+          grep -E '#define CV_VERSION_(MAJOR|MINOR|REVISION) ' \
+            "$OPENCV_PREFIX/include/opencv4/opencv2/core/version.hpp"
           for lib in core imgproc features2d flann; do
-            test -e "$(brew --prefix opencv@4)/lib/libopencv_${lib}.dylib" \
+            test -f "$OPENCV_PREFIX/lib/libopencv_${lib}.a" \
               || {
                 echo "Missing OpenCV module: $lib"
                 exit 1
               }
           done
+          ls -la "$OPENCV_PREFIX/lib" "$OPENCV_PREFIX/lib/opencv4/3rdparty" || true
 
       - name: Build fpprobe + fppair
         run: make
@@ -72,17 +90,14 @@ jobs:
 
       - name: OpenCV layout diagnostics
         run: |
-          OPENCV="$(brew --prefix opencv@4)"
-
-          echo "OpenCV prefix: $OPENCV"
+          echo "OpenCV prefix: $OPENCV_PREFIX"
 
           echo "-- Headers --"
-          find -L "$OPENCV/include" \
+          find -L "$OPENCV_PREFIX/include" \
             -name opencv.hpp -o -name features2d.hpp
 
           echo "-- Libraries --"
-          find -L "$OPENCV/lib" \
-            -name 'libopencv*.dylib'
+          find -L "$OPENCV_PREFIX/lib" -name 'lib*.a'
 
           echo "-- Make variables --"
           make -pn 2>/dev/null | grep -E \
@@ -331,16 +346,13 @@ jobs:
 
           cp build/fpprobe build/fppair build/fpmatch docs/RUNNING.md dist/
 
-          # Bundle OpenCV dylibs next to fpmatch.
-          dylibbundler \
-            -od \
-            -b \
-            -x dist/fpmatch \
-            -d dist/libs \
-            -p @executable_path/libs
-
+          # OpenCV is linked statically: nothing to bundle, nothing from Homebrew
           echo "Final dependencies:"
           otool -L dist/fpmatch
+          if otool -L dist/fpmatch | grep -E '/usr/local|/opt/homebrew'; then
+            echo "fpmatch still links a Homebrew library"
+            exit 1
+          fi
 
           tar -czf hackintoshfp-macos-x86_64.tar.gz -C dist .
 
