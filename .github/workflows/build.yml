@@ -12,48 +12,49 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
-      # OpenCV: our own small static build (scripts/build-deps.sh), not Homebrew's opencv@4 -
-      # Homebrew builds no Intel bottles any more, and opencv@4 pulls in dozens of libraries
+      # libusb, OpenSSL, OpenCV: our own small static builds (scripts/build-deps.sh), cached -
+      # Homebrew builds no Intel bottles any more, so `brew install` compiles from source
       OPENCV_PREFIX: ${{ github.workspace }}/deps/opencv
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: |
-          # small ones only (static libraries are used); OpenCV is built below
-          brew install libusb openssl@3
-
-      - name: Restore OpenCV from the cache
-        id: opencv-cache
+      - name: Restore the libraries from the cache
+        id: deps-cache
         uses: actions/cache/restore@v4
         with:
-          path: deps/opencv
-          key: opencv-4.12.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
+          path: |
+            deps/libusb
+            deps/openssl
+            deps/opencv
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
 
-      - name: Build OpenCV (core, imgproc, features2d, flann; static - only when not cached)
-        if: steps.opencv-cache.outputs.cache-hit != 'true'
+      - name: Build libusb, OpenSSL and OpenCV (static - only when not cached)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         run: |
           command -v cmake >/dev/null || brew install cmake
           cmake --version
           bash scripts/build-deps.sh
 
-      - name: Save OpenCV to the cache (right away, even if a later step fails)
-        if: steps.opencv-cache.outputs.cache-hit != 'true'
+      - name: Save the libraries to the cache (right away, even if a later step fails)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: deps/opencv
-          key: opencv-4.12.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
+          path: |
+            deps/libusb
+            deps/openssl
+            deps/opencv
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
 
       - name: Verify dependencies
         run: |
           echo "Architecture: $(uname -m)"
-          echo "libusb: $(brew --prefix libusb)"
-          echo "OpenSSL: $(brew --prefix openssl@3)"
-          test -f "$(brew --prefix libusb)/lib/libusb-1.0.a"
-          test -f "$(brew --prefix openssl@3)/lib/libssl.a"
-          test -f "$(brew --prefix openssl@3)/lib/libcrypto.a"
+          for f in deps/libusb/lib/libusb-1.0.a deps/libusb/include/libusb-1.0/libusb.h \
+                   deps/openssl/lib/libssl.a deps/openssl/lib/libcrypto.a deps/openssl/include/openssl/ssl.h; do
+            test -f "$f" || { echo "missing: $f"; exit 1; }
+          done
+          ls deps/libusb/.version-* deps/openssl/.version-* deps/opencv/.version-*
 
           echo "OpenCV: $OPENCV_PREFIX"
           grep -E '#define CV_VERSION_(MAJOR|MINOR|REVISION) ' \
@@ -65,7 +66,9 @@ jobs:
                 exit 1
               }
           done
-          ls -la "$OPENCV_PREFIX/lib" "$OPENCV_PREFIX/lib/opencv4/3rdparty" || true
+
+          echo "-- Make variables --"
+          make -pn 2>/dev/null | grep -E '^(LIBUSB_PREFIX|OPENSSL_PREFIX|USB_CFLAGS|CRYPTO_CFLAGS) ' || true
 
       - name: Build fpprobe + fppair
         run: make
