@@ -159,8 +159,11 @@ jobs:
           fi
 
           # switches (0.13): per-user ones need a stored password to turn on
+          # 0.14.1: every switch starts off on a new install; USB suspend is on by default
           hfpctl settings | tee /tmp/settings.txt
-          grep -q '^unlock.*: on' /tmp/settings.txt
+          grep -q '^unlock.*: off' /tmp/settings.txt
+          grep -q '^USB suspend.*: on' /tmp/settings.txt
+          test -x /usr/local/hack-touchid/bin/hfp-service
           grep -q '^macOS password prompts.*: off' /tmp/settings.txt
           hfpctl set unlock off
           hfpctl settings | grep -q '^unlock.*: off'
@@ -213,6 +216,37 @@ jobs:
           grep "lock-screen message" /Library/Logs/HackintoshFP/hfpd.log || true
           sudo defaults delete "$LW" LoginwindowText
 
+          # USB suspend switch (no reader here: just the setting and doctor's line)
+          sudo hfpctl set usb-suspend off
+          hfpctl settings | grep -q '^USB suspend.*: off'
+          sudo hfpctl set usb-suspend on
+          hfpctl doctor | grep -q 'USB suspend'
+
+          # 0.14.1: pause / resume, and a service left switched off in launchd
+          sudo hfpctl pause
+          if hfpctl status; then
+            echo "the service should be stopped while paused"
+            exit 1
+          fi
+          hfpctl status 2>&1 | tee /tmp/paused.txt || true
+          grep -q 'paused' /tmp/paused.txt
+          sudo launchctl print-disabled system | grep -E '"org.hackintoshfp.hfpd" => (disabled|true)'
+          sudo hfpctl resume
+          hfpctl status
+          if sudo launchctl print-disabled system | grep -E '"org.hackintoshfp.hfpd" => (disabled|true)'; then
+            echo "resume should clear launchd's disabled note"
+            exit 1
+          fi
+
+          # switched off by hand: hfpctl says so; reinstalling the package switches it back on
+          sudo launchctl disable system/org.hackintoshfp.hfpd
+          sudo launchctl bootout system/org.hackintoshfp.hfpd || true
+          hfpctl status 2>&1 | tee /tmp/off.txt || true
+          grep -q 'switched off in launchd' /tmp/off.txt
+          sudo installer -pkg build/HackintoshFP-daemon-*.pkg -target /
+          sleep 3
+          hfpctl status
+
       - name: Lock-screen agent and admin dialogs (real authd, no reader)
         run: |
           AA=/usr/local/hack-touchid/HFPAgent.app
@@ -260,9 +294,15 @@ jobs:
           sudo security authorizationdb remove "$CIR"
 
           sudo cat /Library/Logs/HackintoshFP/hfpd.log
-          sudo hfp-uninstall --purge
+          sudo hfp-uninstall
 
           test ! -e /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
+          test ! -e /Library/Logs/HackintoshFP
+          test ! -e "/Library/Application Support/HackintoshFP"
+          if sudo launchctl print-disabled system | grep -E '"org.hackintoshfp.hfpd" => (disabled|true)'; then
+            echo "launchd still keeps the service switched off after uninstalling"
+            exit 1
+          fi
           test ! -e "$PLUG"
           test ! -e /usr/local/hack-touchid
           test ! -e /Library/Security/HackintoshFP
