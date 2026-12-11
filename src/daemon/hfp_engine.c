@@ -256,6 +256,9 @@ static void id_save(const hfp_engine *e)
         unlink(tmp);
 }
 
+/* Factory data first, then the sensor settings (a sensor reset and the settings download),
+ * then the chip ID: a register read before that answers zeros when the sensor was left idle
+ * (0.14.2+ idles it when a session closes) - which is why the chip ID read failed so often. */
 static void read_identity(hfp_engine *e)
 {
     if (!e->have_good)
@@ -263,6 +266,17 @@ static void read_identity(hfp_engine *e)
     uint16_t chip = 0, len = 0;
     uint8_t otp[sizeof(e->otp)];
     int tries_c = 0, tries_o = 0;
+    for (; tries_o < 3 && !len; tries_o++) {
+        uint8_t z[2] = { 0, 0 };
+        uint16_t rl = sizeof(otp);
+        if (fp_cmd_wait(&e->io, FP_CMD_READ_OTP, z, 2, otp, &rl, 800) == 0 && rl >= 16)
+            len = rl;
+    }
+    if (len) { memcpy(e->otp, otp, len); e->otp_len = len; }
+    else if (e->have_good) { memcpy(e->otp, e->good_otp, e->good_otp_len); e->otp_len = e->good_otp_len; }
+    else e->otp_len = 0;
+    e->chipid = e->have_good ? e->good_chipid : 0;
+    fp_sensor_config(&e->io, e->otp, e->otp_len, e->chipid, &e->st);
     for (; tries_c < 3 && !chip; tries_c++) {
         uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16];
         uint16_t rl = sizeof(rsp);
@@ -278,33 +292,22 @@ static void read_identity(hfp_engine *e)
                      cr == 0 ? "answer " : cr == -2 ? "no answer" : "failed", h);
         }
     }
-    for (; tries_o < 3 && !len; tries_o++) {
-        uint8_t z[2] = { 0, 0 };
-        uint16_t rl = sizeof(otp);
-        if (fp_cmd_wait(&e->io, FP_CMD_READ_OTP, z, 2, otp, &rl, 800) == 0 && rl >= 16)
-            len = rl;
-    }
     int fresh = chip && len;
-    if (fresh && e->have_good && (chip != e->good_chipid || len != e->good_otp_len ||
-                                  memcmp(otp, e->good_otp, len) != 0) && fp_trace)
-        fp_trace("session: the reader's factory data differ from earlier in this run - using the new");
     if (fresh) {
         int changed = !e->have_good || chip != e->good_chipid || len != e->good_otp_len ||
                       memcmp(otp, e->good_otp, len) != 0;
+        if (changed && e->have_good && fp_trace)
+            fp_trace("session: the reader's identity differs from the remembered one - using the new");
         e->good_chipid = chip;
         memcpy(e->good_otp, otp, len);
         e->good_otp_len = len;
         e->have_good = 1;
         if (changed) id_save(e);
-    } else if (!chip && len && e->have_good && fp_trace &&
-               (len != e->good_otp_len || memcmp(otp, e->good_otp, len) != 0)) {
-        fp_trace("session: factory data differ from the remembered ones - using the remembered");
     }
     e->otp_ok = fresh || e->have_good;
     e->chipid = e->have_good ? e->good_chipid : chip;
     e->otp_len = e->have_good ? e->good_otp_len : len;
     if (e->have_good) memcpy(e->otp, e->good_otp, e->good_otp_len);
-    else if (len) memcpy(e->otp, otp, len);
     if (fp_trace)
         fp_trace("session: chip 0x%04x, factory data %u bytes (%s; %d+%d reads)", e->chipid,
                  e->otp_len, fresh ? "read now" : e->have_good ? "read failed - using the remembered values" :
@@ -330,8 +333,7 @@ static int begin_once(hfp_engine *e)
 
     if (e->repaired && fp_trace)
         fp_trace("session: wrote a fresh pairing key to the reader");
-    read_identity(e);
-    fp_sensor_config(&e->io, e->otp, e->otp_len, e->chipid, &e->st);
+    read_identity(e);                 /* also sends the sensor settings */
 
     e->tls = NULL;
     if (e->use_tls) {
@@ -355,8 +357,8 @@ static int begin_once(hfp_engine *e)
         fp_send_cmd(&e->io, FP_CMD_TLS_CONFIRM, z2, 2);
     }
 
-    int loaded = fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) == 0;
-    if (!loaded && !e->otp_ok && fp_base_load_any(&e->st) == 0) {
+    int loaded = !e->skip_base_load && fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) == 0;
+    if (!loaded && !e->skip_base_load && !e->otp_ok && fp_base_load_any(&e->st) == 0) {
         loaded = 1;                 /* identity unknown: this laptop has one reader */
         if (fp_trace) fp_trace("session: reader identity unknown - using the saved calibration anyway");
     }
@@ -370,7 +372,8 @@ static int begin_once(hfp_engine *e)
     } else {
         void *pair[3] = { NULL, NULL, NULL };
         uint8_t ref[12];
-        if (fp_trace) fp_trace("session: no saved calibration - measuring the empty reader");
+        if (fp_trace) fp_trace(e->skip_base_load ? "session: recalibrating - measuring the empty reader" :
+                               "session: no saved calibration - measuring the empty reader");
         if (fp_base_peek_table(ref) == 0)
             fp_fdt_set_reference(ref);      /* the file's levels, even if it's not for this read */
         r = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, pair);
@@ -768,13 +771,14 @@ int hfp_engine_verify(hfp_engine *e, hfp_cand *c, int n, int timeout_s, int trie
 int hfp_engine_calibrate(hfp_engine *e, hfp_event_fn ev, void *ctx)
 {
     hfp_engine_end(e);
-    fp_base_forget();
+    e->skip_base_load = 1;          /* measure anew; the saved one is kept until a touch confirms */
     emit(ev, ctx, HFP_EV_CALIBRATING, 0, 0, 0, "keep your finger off the reader");
     for (int waited = 0; waited < e->calib_wait_ms && !e->cancel; waited += 100)
         usleep(100 * 1000);
     if (e->cancel)
         return HFP_E_CANCELLED;
-    int r = hfp_engine_begin(e);              /* no saved calibration: measures the empty reader */
+    int r = hfp_engine_begin(e);              /* measures the empty reader */
+    e->skip_base_load = 0;
     if (r)
         return r;
     uint8_t gray[FP_IMG_PX];

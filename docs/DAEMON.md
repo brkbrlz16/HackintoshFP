@@ -245,7 +245,8 @@ and measures again. If a table taken with a finger on slipped through anyway
 chip ID and factory data, which the saved calibration is filed under, are read
 with retries and remembered in `reader-id` (next to the pairing key): the chip
 ID read fails often - after a restart, in every session - and the remembered
-values stand in, across restarts too. If the reader's identity can't be known at
+values stand in, across restarts too. The chip ID is read after the sensor
+settings are sent: read before them, an idled sensor answers zeros. If the reader's identity can't be known at
 all, the saved calibration is used anyway (this laptop has one reader), and
 nothing new is saved. If an empty-reader measurement can't be taken because a
 finger stays on the reader, the reader's known empty levels are used instead.
@@ -303,7 +304,8 @@ wakes a reader an older version left suspended.
 
 ```sh
 hfpctl doctor            # checks everything and says what to fix
-hfpctl calibrate         # measure the empty reader again (finger OFF, then one touch)
+hfpctl calibrate         # measure the empty reader again (finger OFF, then one touch;
+                         # without that touch the previous calibration is kept)
 sudo hfpctl debug on     # 24 hours: keep every captured image in /Library/Logs/HackintoshFP/images,
                          # and log what the reader reports ("debug:" lines in hfpd.log)
 sudo hfpctl debug off

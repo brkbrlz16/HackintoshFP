@@ -848,7 +848,7 @@ static void run_op(op *o)
             logf_("calibrate: new calibration measured and confirmed");
         } else {
             reply_error(o->conn, o->req, engine_err_code(r), "%s",
-                        r == HFP_E_TIMEOUT ? "no touch to confirm - the new calibration wasn't saved"
+                        r == HFP_E_TIMEOUT ? "no touch to confirm - the previous calibration is kept"
                                            : (g_engine.err[0] ? g_engine.err : "calibration failed"));
             logf_("calibrate: not completed (%d)", r);
         }

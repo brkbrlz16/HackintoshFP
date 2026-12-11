@@ -1342,8 +1342,10 @@ static void test_engine(void)
     /* nobody touches to confirm: not saved */
     g_em.down_on_arm = 0; g_em.down_every_arm = 0;
     e.press_quiet_ms = 500;
-    { int cr = hfp_engine_calibrate(&e, ev_count, NULL); CHECK(cr == HFP_E_TIMEOUT); }
-    CHECK(access(basep, F_OK) != 0);
+    { struct stat b0, b1; CHECK(stat(basep, &b0) == 0);
+      int cr = hfp_engine_calibrate(&e, ev_count, NULL); CHECK(cr == HFP_E_TIMEOUT);
+      /* 0.14.6: the previous calibration is kept (it used to be deleted first) */
+      CHECK(stat(basep, &b1) == 0 && b1.st_mtime == b0.st_mtime && b1.st_size == b0.st_size); }
     hfp_engine_end(&e);
     fp_tmpl_free(&c[0].t); fp_tmpl_free(&c[1].t);
     unsetenv("FP_BASE_PATH");
