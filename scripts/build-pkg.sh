@@ -126,12 +126,18 @@ fi
 
 "$AGENT_BIN" --version
 
-# hfpd links OpenCV dynamically: bundle those dylibs next to it.
-dylibbundler -od -b -x "$H/bin/hfpd" -d "$H/lib/libs" -p @executable_path/../lib/libs
-for f in "$H"/lib/libs/*.dylib; do codesign --force --sign - "$f"; done
-codesign --force --sign - "$H/bin/hfpd"
+# hfpd links OpenCV statically when it was built by scripts/build-deps.sh (CI): nothing to
+# bundle. Built against Homebrew's opencv@4 dylibs instead: bundle those next to it.
+if otool -L "$H/bin/hfpd" | grep -E '^\s*(/usr/local/(opt|Cellar)|/opt/homebrew)' >/dev/null; then
+  dylibbundler -od -b -x "$H/bin/hfpd" -d "$H/lib/libs" -p @executable_path/../lib/libs
+  for f in "$H"/lib/libs/*.dylib; do codesign --force --sign - "$f"; done
+  codesign --force --sign - "$H/bin/hfpd"
+fi
 echo "hfpd links:"; otool -L "$H/bin/hfpd"
-if otool -L "$H/bin/hfpd" "$H/lib/libs/"*.dylib | grep -E '^\s*(/usr/local/(opt|Cellar)|/opt/homebrew)'; then
+LINKED="$H/bin/hfpd"
+if ls "$H"/lib/libs/*.dylib >/dev/null 2>&1; then LINKED="$LINKED $(ls "$H"/lib/libs/*.dylib | tr '\n' ' ')"; fi
+# shellcheck disable=SC2086
+if otool -L $LINKED | grep -E '^\s*(/usr/local/(opt|Cellar)|/opt/homebrew)'; then
   echo "a Homebrew path is still linked" >&2; exit 1
 fi
 

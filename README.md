@@ -39,10 +39,15 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 
 GitHub Actions builds on `macos-26-intel` (see `.github/workflows/build.yml`)
 and uploads the tools (`hackintoshfp-macos-x86_64`) and the service installer
-(`hackintoshfp-daemon-pkg`). libusb and libcrypto are linked
-statically, so the binary needs nothing from Homebrew.
+(`hackintoshfp-daemon-pkg`). libusb, OpenSSL and OpenCV are linked
+statically, so the binaries need nothing from Homebrew. OpenCV comes from
+`scripts/build-deps.sh`: a small static build of the four modules the matcher
+uses (core, imgproc, features2d, flann), cached between CI runs - Homebrew no
+longer builds Intel bottles, and its `opencv@4` would compile dozens of
+libraries from source.
 
-Locally on a Mac: `brew install libusb openssl@3 && make && make test`.
+Locally on a Mac: `brew install libusb openssl@3 && make && make test`; for
+the service too: `bash scripts/build-deps.sh && make pkg`.
 
 `make test` runs the protocol code against a simulated reader: frame
 encoding against captured frames, the read-only allowlist, the key envelope

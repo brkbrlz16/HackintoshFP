@@ -4,6 +4,7 @@
 #   make         build build/fpprobe and build/fppair (no OpenCV needed)
 #   make test    build and run the tests against a simulated reader
 #   make fpmatch build build/fpmatch (enroll/verify) - needs OpenCV 4
+#                (Homebrew's opencv@4, or a small static one: bash scripts/build-deps.sh)
 #   make daemon  build build/hfpd, hfpctl, pam_hfp.so, hfp-pamcheck (macOS, OpenCV 4)
 #   make pkg     daemon + scripts/build-pkg.sh -> build/HackintoshFP-daemon.pkg
 #   make clean
@@ -45,14 +46,17 @@ ifeq ($(UNAME),Darwin)
   PAIR_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS)
   TEST_LIBS := $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a
 
-  # Explicitly use OpenCV 4. Do NOT use the default Homebrew opencv formula (OpenCV 5).
-  OPENCV_PREFIX ?= $(shell brew --prefix opencv@4 2>/dev/null)
+  # OpenCV 4: the static build from scripts/build-deps.sh when there is one (CI: deps/opencv,
+  # or OPENCV_PREFIX=...), else Homebrew's opencv@4. Not the default "opencv" formula (OpenCV 5).
+  OPENCV_PREFIX ?= $(if $(wildcard deps/opencv/lib/libopencv_core.a),$(CURDIR)/deps/opencv,$(shell brew --prefix opencv@4 2>/dev/null))
   OPENCV_HDR := $(shell find -L "$(OPENCV_PREFIX)/include" -type f -path '*/opencv2/opencv.hpp' -print -quit 2>/dev/null)
   OPENCV_INCROOT := $(patsubst %/opencv2/opencv.hpp,%,$(OPENCV_HDR))
-  OPENCV_LIBDL := $(shell find -L "$(OPENCV_PREFIX)/lib" -name 'libopencv_core*.dylib' -print -quit 2>/dev/null)
+  OPENCV_LIBDL := $(shell find -L "$(OPENCV_PREFIX)/lib" \( -name 'libopencv_core*.dylib' -o -name 'libopencv_core.a' \) -print -quit 2>/dev/null)
   OPENCV_LIBDIR := $(patsubst %/,%,$(dir $(OPENCV_LIBDL)))
   OPENCV_CFLAGS := $(if $(OPENCV_INCROOT),-I$(OPENCV_INCROOT),)
-  OPENCV_LIBS := -L$(OPENCV_LIBDIR) -lopencv_core -lopencv_imgproc -lopencv_features2d -lopencv_flann
+  # dependents first (matters for static libraries); a static build adds its own zlib
+  OPENCV_LIBS := -L$(OPENCV_LIBDIR) -lopencv_features2d -lopencv_flann -lopencv_imgproc -lopencv_core \
+                 $(if $(filter %.a,$(OPENCV_LIBDL)),$(wildcard $(OPENCV_LIBDIR)/opencv4/3rdparty/*.a),)
 
   MATCH_LIBS := $(LIBUSB_PREFIX)/lib/libusb-1.0.a $(OPENSSL_PREFIX)/lib/libssl.a $(OPENSSL_PREFIX)/lib/libcrypto.a $(FRAMEWORKS) $(OPENCV_LIBS)
   SIGN := codesign --force --sign -
@@ -159,3 +163,4 @@ $(BUILD):
 # Clean everything
 clean:
 	rm -rf $(BUILD) dist
+# (deps/ - the OpenCV from scripts/build-deps.sh - is kept: rm -rf deps to rebuild it)
