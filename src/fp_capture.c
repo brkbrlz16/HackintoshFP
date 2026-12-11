@@ -736,6 +736,15 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     }
     if (r != 0) {
         TRACE("measuring the empty reader: failed (%d)", r);
+        if (r == -2 && g_ref_valid) {
+            /* a finger stayed on throughout: watch with the reader's known empty levels rather
+             * than an empty table (which would never report a touch) */
+            memcpy(st->down_base, g_ref, 12);
+            st->base_valid = 1;
+            char t[64];
+            TRACE("using the reader's known empty levels instead (table %s)",
+                  fp_fdt_text(g_ref, 1, t, sizeof(t)));
+        }
         return r;
     }
     r = fp_fdt_capture_base_image(tls, io, st);

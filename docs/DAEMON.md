@@ -243,8 +243,12 @@ and measures again. If a table taken with a finger on slipped through anyway
 (the reader then reads far above it, or touch-wake pictures keep coming back
 "brighter than the empty reader"), it's measured again at once. The reader's
 chip ID and factory data, which the saved calibration is filed under, are read
-with retries; if a read still fails (it can right after a wake), the values from
-earlier in the same run stand in, and nothing is saved without them.
+with retries and remembered in `reader-id` (next to the pairing key): the chip
+ID read fails often - after a restart, in every session - and the remembered
+values stand in, across restarts too. If the reader's identity can't be known at
+all, the saved calibration is used anyway (this laptop has one reader), and
+nothing new is saved. If an empty-reader measurement can't be taken because a
+finger stays on the reader, the reader's known empty levels are used instead.
 
 After macOS shuts down or restarts, the reader feels touches but sends no
 pictures until it gets a fresh pairing key (Windows writes one on every boot).

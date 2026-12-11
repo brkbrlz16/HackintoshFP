@@ -206,16 +206,77 @@ static void elog(const char *fmt, ...)
  * Right after a wake a read can fail; they never change, so the values from earlier in this run
  * stand in. Without either, nothing is saved (a calibration filed under the wrong reader would
  * never load again). */
+/* The identity is remembered on disk next to the pairing key (0.14.6): the chip ID read fails
+ * often - after a restart in every session - and without it the saved calibration was never
+ * used. "HFID", chip ID, length, factory data. */
+static void id_path(const hfp_engine *e, char *out, size_t cap)
+{
+    const char *slash = strrchr(e->key_path, '/');
+    int dl = slash ? (int)(slash - e->key_path) : 0;
+    snprintf(out, cap, "%.*s%sreader-id", dl, e->key_path, slash ? "/" : "");
+}
+
+static void id_load(hfp_engine *e)
+{
+    char p[300];
+    uint8_t b[8 + sizeof(e->good_otp)];
+    id_path(e, p, sizeof(p));
+    int fd = open(p, O_RDONLY);
+    if (fd < 0)
+        return;
+    ssize_t n = read(fd, b, sizeof(b));
+    close(fd);
+    if (n < 8 || memcmp(b, "HFID", 4) != 0)
+        return;
+    uint16_t chip = (uint16_t)(b[4] | (b[5] << 8)), len = (uint16_t)(b[6] | (b[7] << 8));
+    if (!chip || len < 16 || len > sizeof(e->good_otp) || n != 8 + len)
+        return;
+    e->good_chipid = chip;
+    memcpy(e->good_otp, b + 8, len);
+    e->good_otp_len = len;
+    e->have_good = 1;
+}
+
+static void id_save(const hfp_engine *e)
+{
+    char p[300], tmp[310];
+    uint8_t b[8 + sizeof(e->good_otp)];
+    id_path(e, p, sizeof(p));
+    snprintf(tmp, sizeof(tmp), "%s.new", p);
+    memcpy(b, "HFID", 4);
+    b[4] = (uint8_t)e->good_chipid; b[5] = (uint8_t)(e->good_chipid >> 8);
+    b[6] = (uint8_t)e->good_otp_len; b[7] = (uint8_t)(e->good_otp_len >> 8);
+    memcpy(b + 8, e->good_otp, e->good_otp_len);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return;
+    int ok = write(fd, b, 8u + e->good_otp_len) == (ssize_t)(8u + e->good_otp_len);
+    close(fd);
+    if (!ok || rename(tmp, p) != 0)
+        unlink(tmp);
+}
+
 static void read_identity(hfp_engine *e)
 {
+    if (!e->have_good)
+        id_load(e);
     uint16_t chip = 0, len = 0;
     uint8_t otp[sizeof(e->otp)];
     int tries_c = 0, tries_o = 0;
     for (; tries_c < 3 && !chip; tries_c++) {
         uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16];
         uint16_t rl = sizeof(rsp);
-        if (fp_cmd_wait(&e->io, FP_CMD_CHIPREG_READ, q, 5, rsp, &rl, 500) == 0 && rl >= 3)
+        int cr = fp_cmd_wait(&e->io, FP_CMD_CHIPREG_READ, q, 5, rsp, &rl, 500);
+        if (cr == 0 && rl >= 3)
             chip = (uint16_t)(rsp[1] | (rsp[2] << 8));
+        if (!chip && fp_trace) {
+            char h[64] = "";
+            int hn = 0;
+            for (int k = 0; cr == 0 && k < rl && k < 12; k++)
+                hn += snprintf(h + hn, sizeof(h) - (size_t)hn, "%02x", rsp[k]);
+            fp_trace("session: chip ID read %d: %s%s", tries_c + 1,
+                     cr == 0 ? "answer " : cr == -2 ? "no answer" : "failed", h);
+        }
     }
     for (; tries_o < 3 && !len; tries_o++) {
         uint8_t z[2] = { 0, 0 };
@@ -228,10 +289,16 @@ static void read_identity(hfp_engine *e)
                                   memcmp(otp, e->good_otp, len) != 0) && fp_trace)
         fp_trace("session: the reader's factory data differ from earlier in this run - using the new");
     if (fresh) {
+        int changed = !e->have_good || chip != e->good_chipid || len != e->good_otp_len ||
+                      memcmp(otp, e->good_otp, len) != 0;
         e->good_chipid = chip;
         memcpy(e->good_otp, otp, len);
         e->good_otp_len = len;
         e->have_good = 1;
+        if (changed) id_save(e);
+    } else if (!chip && len && e->have_good && fp_trace &&
+               (len != e->good_otp_len || memcmp(otp, e->good_otp, len) != 0)) {
+        fp_trace("session: factory data differ from the remembered ones - using the remembered");
     }
     e->otp_ok = fresh || e->have_good;
     e->chipid = e->have_good ? e->good_chipid : chip;
@@ -240,7 +307,7 @@ static void read_identity(hfp_engine *e)
     else if (len) memcpy(e->otp, otp, len);
     if (fp_trace)
         fp_trace("session: chip 0x%04x, factory data %u bytes (%s; %d+%d reads)", e->chipid,
-                 e->otp_len, fresh ? "read now" : e->have_good ? "READ FAILED - using earlier values" :
+                 e->otp_len, fresh ? "read now" : e->have_good ? "read failed - using the remembered values" :
                  "READ FAILED - nothing will be saved", tries_c, tries_o);
 }
 
@@ -288,7 +355,12 @@ static int begin_once(hfp_engine *e)
         fp_send_cmd(&e->io, FP_CMD_TLS_CONFIRM, z2, 2);
     }
 
-    if (fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) == 0) {
+    int loaded = fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) == 0;
+    if (!loaded && !e->otp_ok && fp_base_load_any(&e->st) == 0) {
+        loaded = 1;                 /* identity unknown: this laptop has one reader */
+        if (fp_trace) fp_trace("session: reader identity unknown - using the saved calibration anyway");
+    }
+    if (loaded) {
         fp_fdt_set_reference(e->st.down_base);
         if (fp_trace) {
             char t[64];

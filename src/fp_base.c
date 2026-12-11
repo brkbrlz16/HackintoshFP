@@ -116,6 +116,25 @@ int fp_base_load(fp_sensor_state *st, uint16_t chipid,
     return fp_base_parse(buf, (size_t)n, chipid, otp, otp_len, st);
 }
 
+int fp_base_load_any(fp_sensor_state *st)
+{
+    static uint8_t buf[FP_BASE_FILE_BYTES + 1];
+    int fd = open(fp_base_path(), O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n != FP_BASE_FILE_BYTES || get32(buf) != MAGIC || get32(buf + 4) != 1)
+        return -1;
+    memcpy(st->down_base, buf + 20, 12);
+    memcpy(st->img_base, buf + 32, FP_IMG16_BYTES);
+    st->base_valid = 1;
+    st->img_base_valid = 1;
+    st->base_proven = 1;
+    st->base_dirty = 0;
+    return 0;
+}
+
 int fp_base_peek_table(uint8_t table[12])
 {
     uint8_t buf[32];

@@ -1302,6 +1302,25 @@ static void test_engine(void)
       CHECK(hfp_engine_repair(&e, &rep) == 0 && rep == 0 && g_em.writes == w0 + 1); }
     CHECK(hfp_engine_begin(&e) == 0);
 
+    /* 0.14.6: the identity is remembered on disk; a fresh hfpd (a new engine) whose chip ID read
+     * fails uses it - and the saved calibration loads */
+    { char idp[320]; snprintf(idp, sizeof(idp), "%s/reader-id", g_tmp);
+      CHECK(access(idp, F_OK) == 0);
+      hfp_engine e2;
+      hfp_engine_init(&e2, &tr, key); e2.use_tls = 0;
+      g_em.chip_fail_count = 3;
+      CHECK(hfp_engine_begin(&e2) == 0 && e2.otp_ok && e2.chipid == g_em.chipid &&
+            e2.st.base_valid && e2.st.img_base_valid && e2.st.base_proven);
+      hfp_engine_end(&e2);
+      /* nothing remembered and the chip ID unreadable: the saved calibration is used anyway */
+      unlink(idp);
+      hfp_engine e3;
+      hfp_engine_init(&e3, &tr, key); e3.use_tls = 0;
+      g_em.chip_fail_count = 3;
+      CHECK(hfp_engine_begin(&e3) == 0 && !e3.otp_ok && e3.st.base_valid && e3.st.img_base_valid);
+      hfp_engine_end(&e3);
+      g_em.chip_fail_count = 0; }
+
     /* the reader vanishes mid-wait (USB reset, wake): an I/O error, never "cancelled" */
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;
     e.press_quiet_ms = 5000;
@@ -1397,6 +1416,15 @@ static void test_tables(void)
     int asks = 0;
     for (int i = before; i < m.ncmds && i < MOCK_MAX_LOG; i++) asks += m.cmd_log[i] == 0x20;
     CHECK(asks == 2);
+    /* a finger stays on through every sample: the known empty levels are used, not zeros */
+    m.no_pictures = 0;
+    fp_fdt_set_reference(good);
+    memset(st.down_base, 0, 12); st.base_valid = 0;
+    m.sample_finger = 99;
+    CHECK(fp_fdt_recalibrate(NULL, &io, &st, NULL, NULL) == -2);
+    CHECK(st.base_valid && memcmp(st.down_base, good, 12) == 0);
+    m.sample_finger = 0;
+    m.no_pictures = 1;
     /* the empty-reader picture never comes: the recalibration says so */
     m.down_on_arm = 0; m.down_every_arm = 0;
     CHECK(fp_fdt_recalibrate(NULL, &io, &st, NULL, NULL) == FP_CAPTURE_NO_PICTURE);

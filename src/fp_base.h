@@ -41,6 +41,9 @@ int fp_base_load(fp_sensor_state *st, uint16_t chipid,
 /* Only the finger-detection table of the saved file (no check that it's this reader's): the
  * reader's empty levels, to tell an "empty" measurement taken with a finger on. 0 ok. */
 int fp_base_peek_table(uint8_t table[12]);
+/* The saved calibration without checking which reader it's for: when the reader's identity
+ * can't be read at all (this laptop has one reader). 0 ok. */
+int fp_base_load_any(fp_sensor_state *st);
 int fp_base_forget(void);
 
 #endif
