@@ -18,4 +18,7 @@ void        hfp_prompt_update(hfp_prompt *p, const char *message);
 /* Removes it; pressing the button afterwards does nothing. Frees p. */
 void        hfp_prompt_close(hfp_prompt *p);
 
+/* A one-off notice with an OK button, on the console user's screen. Doesn't wait. */
+void        hfp_notice(const char *header, const char *message);
+
 #endif

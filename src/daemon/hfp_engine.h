@@ -68,6 +68,14 @@ typedef struct hfp_engine {
     int        last_score;     /* verify: the best score of the last press (for logging misses) */
     char       dump_dir[200];  /* non-empty: save every captured image there (PGM) for debugging */
     unsigned   dump_seq;
+    /* After a touch woke the Mac: until this time (CLOCK_MONOTONIC ms), presses are looked for
+     * by taking pictures, so the finger that woke it counts and a reader whose finger detection
+     * didn't come back can't keep the lock screen from noticing a finger. 0 = off. */
+    long       poll_until_ms;
+    int        poll_need_lift;
+    int        quiet_recals;   /* this operation: re-measured because nothing was felt for long */
+    long       finger_ms;      /* CLOCK_MONOTONIC ms the last press was read (timing log) */
+    int        polled;         /* the last press was found by a picture */
 } hfp_engine;
 
 typedef struct hfp_cand {
@@ -106,6 +114,9 @@ int  hfp_engine_prepare_sleep(hfp_engine *e, int arm);
 
 /* Wait for any touch (no matching): to wake a dark display. HFP_E_* */
 int  hfp_engine_wait_touch(hfp_engine *e, int timeout_s, hfp_event_fn ev, void *ctx);
+
+/* CLOCK_MONOTONIC in ms (the clock of poll_until_ms and finger_ms). */
+long hfp_engine_now_ms(void);
 
 /* Key file helpers (atomic, 0600). 0 ok. */
 int  hfp_key_load(const char *path, uint8_t key[32]);

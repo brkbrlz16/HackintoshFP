@@ -13,14 +13,16 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 2. `fpmatch` enroll + match (SIGFM/OpenCV 4): calibration, two-round enrollment, learning | done (0.11 retunes the cut-offs) |
 | 3. `hfpd` background service + `hfpctl` + fingerprint for `sudo` (see `docs/DAEMON.md`) | done |
 | 4. Lock screen and admin dialogs | done |
-| 4b. Switches for the pane, lock-screen message, wake on a dark display, macOS password prompts, Touch ID-style panel for admin requests and sudo, `hfpctl doctor` / `calibrate` / `debug` (0.13) | **this build** |
-| 5. Fingerprint & Password pane + admin panel: the **HackintoshFPGUI** repo, its own installer | **this build** |
+| 4b. Switches for the pane, lock-screen message, wake on a dark display, macOS password prompts, Touch ID-style panel for admin requests and sudo, `hfpctl doctor` / `calibrate` / `debug` (0.13) | done |
+| 5. Fingerprint & Password pane + admin panel: the **HackintoshFPGUI** repo, its own installer | done |
+| 6. USB suspend while unused (default on), wake by touch that unlocks with the waking finger, `hfpctl pause` / `resume`, an uninstaller that removes everything (0.14.1) | **this build** |
 
 ## The reader
 
 - USB CDC-ACM device. On macOS `AppleUSBCDCCompositeDevice` sits on the device
   but no driver takes the interfaces, so a user-space program can claim them.
-  No kext is needed for now.
+  No kext is needed: the service also suspends the reader's USB port while it's
+  unused, from user space.
 - STM32 MCU running Goodix firmware `GF_ST411SEC_APP_12508` (the Windows driver
   1.1.125.12 carries this exact image), SPI sensor "ChicagoHS" 80x64.
 - Commands in plain A0 frames; images over TLS 1.2 PSK

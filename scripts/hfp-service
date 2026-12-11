@@ -1,0 +1,131 @@
+#!/bin/bash
+# hfp-service - switch HackintoshFP off for a while, and back on (run through: sudo hfpctl pause|resume)
+#
+#   pause    sudo and admin dialogs go back to the password only, the lock-screen message to
+#            yours; then the service, the lock-screen helper and the GUI's panel are stopped and
+#            switched off in launchd (they stay stopped, even after a restart). Which switches
+#            were on is remembered.
+#   resume   everything is switched on in launchd and started again, and the switches that were
+#            on before the pause are turned back on. Also the repair for a service or helper
+#            that was left switched off ("disabled") in launchd some other way.
+#
+# Fingers, settings, the stored password and the calibration are not touched.
+set -uo pipefail
+
+HOME_DIR=/usr/local/hack-touchid
+STATE="$HOME_DIR/paused"
+SETTINGS="$HOME_DIR/settings"
+SUPPORT="/Library/Application Support/HackintoshFP"
+DAEMON=org.hackintoshfp.hfpd
+DAEMON_PLIST="/Library/LaunchDaemons/$DAEMON.plist"
+HFPCTL="$HOME_DIR/bin/hfpctl"
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo: sudo hfpctl ${1:-pause|resume}" >&2; exit 1; }
+say() { echo "==> $*"; }
+
+# Per-user launch agents of this project (the lock-screen helper, and the GUI's panel if installed).
+agent_plists() { ls /Library/LaunchAgents/org.hackintoshfp.*.plist 2>/dev/null; }
+label_of() { /usr/libexec/PlistBuddy -c 'Print :Label' "$1" 2>/dev/null; }
+# Everyone who can have a GUI session (enable/disable is remembered per user, logged in or not).
+all_uids() { dscl . -list /Users UniqueID 2>/dev/null | awk '$2 >= 500 {print $2}'; }
+gui_uids() {   # sessions now: the console user and anyone running a Dock
+  { stat -f %u /dev/console 2>/dev/null; ps -axo uid=,comm= | awk '$2 ~ /\/Dock$|^Dock$/ {print $1}'; } \
+    | awk '$1 != 0' | sort -u
+}
+
+service_up() {
+  local i
+  for i in $(seq 1 ${1:-20}); do
+    "$HFPCTL" status >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+sudo_on()  { grep -qs '^[^#]*pam_hfp' /etc/pam.d/sudo_local; }
+admin_on() { ls "$SUPPORT/authdb/"*.plist >/dev/null 2>&1; }
+lm_on()    { grep -qs '^lock-message=1' "$SETTINGS"; }
+
+pause() {
+  if [ -f "$STATE" ]; then
+    echo "Already paused (since $(stat -f '%Sm' "$STATE")). To switch it back on: sudo hfpctl resume"
+  else
+    { sudo_on && echo sudo; admin_on && echo admin-dialogs; lm_on && echo lock-message; } > "$STATE.new"
+    mv -f "$STATE.new" "$STATE"
+  fi
+
+  # 1. back to macOS's own behaviour first (these work without the service, too)
+  if sudo_on; then say "sudo: password only"; "$HOME_DIR/bin/hfp-sudo" disable >/dev/null || true; fi
+  if admin_on; then say "Admin dialogs: macOS's own"; "$HOME_DIR/bin/hfp-admin" disable >/dev/null || true; fi
+  if lm_on; then
+    say "Lock-screen message: yours"
+    if ! "$HFPCTL" set lock-message off >/dev/null 2>&1; then
+      saved="$(sed -n 's/^lock-message-saved=//p' "$SETTINGS" | head -1)"
+      LW=/Library/Preferences/com.apple.loginwindow
+      if [ "${saved:0:1}" = 1 ] && [ -n "${saved:1}" ]; then
+        defaults write "$LW" LoginwindowText -string "${saved:1}"
+      else
+        defaults delete "$LW" LoginwindowText 2>/dev/null || true
+      fi
+      sed -i '' 's/^lock-message=1/lock-message=0/' "$SETTINGS" 2>/dev/null || true
+    fi
+  fi
+
+  # 2. stop and switch off: the helpers first, then the service
+  say "Stopping the lock-screen helper, the panel and the service"
+  for p in $(agent_plists); do
+    l="$(label_of "$p")"; [ -n "$l" ] || continue
+    for u in $(all_uids); do launchctl disable "gui/$u/$l" 2>/dev/null; done
+    for u in $(gui_uids); do launchctl bootout "gui/$u/$l" 2>/dev/null; done
+  done
+  launchctl disable "system/$DAEMON" 2>/dev/null
+  launchctl bootout "system/$DAEMON" 2>/dev/null
+  echo
+  echo "Paused. Fingerprint is off everywhere; your password works as usual. Fingers and settings"
+  echo "are kept. To switch it back on: sudo hfpctl resume"
+}
+
+resume() {
+  # 1. switched on in launchd (also clears a "disabled" left behind some other way) and started
+  say "Starting the service"
+  if [ ! -f "$DAEMON_PLIST" ]; then
+    echo "The service isn't installed ($DAEMON_PLIST is missing). Install the HackintoshFP package." >&2
+    exit 1
+  fi
+  launchctl enable "system/$DAEMON"
+  launchctl bootstrap system "$DAEMON_PLIST" 2>/dev/null || launchctl kickstart -k "system/$DAEMON" 2>/dev/null
+  if ! service_up 30; then
+    echo "The service didn't start - see /Library/Logs/HackintoshFP/hfpd.log" >&2
+    exit 1
+  fi
+  say "Starting the lock-screen helper (and the panel, if installed)"
+  for p in $(agent_plists); do
+    l="$(label_of "$p")"; [ -n "$l" ] || continue
+    for u in $(all_uids); do launchctl enable "gui/$u/$l" 2>/dev/null; done
+    for u in $(gui_uids); do
+      launchctl bootstrap "gui/$u" "$p" 2>/dev/null \
+        || launchctl asuser "$u" sudo -u "#$u" launchctl bootstrap "gui/$u" "$p" 2>/dev/null \
+        || launchctl kickstart -k "gui/$u/$l" 2>/dev/null || true
+    done
+  done
+
+  # 2. the switches that were on before the pause
+  if [ -f "$STATE" ]; then
+    while read -r sw; do
+      case "$sw" in
+        sudo)          say "sudo: fingerprint"; "$HOME_DIR/bin/hfp-sudo" enable >/dev/null || echo "  (couldn't - turn it on in the pane)";;
+        admin-dialogs) say "Admin dialogs: fingerprint"; "$HOME_DIR/bin/hfp-admin" enable >/dev/null || echo "  (couldn't - turn it on in the pane)";;
+        lock-message)  say "Lock-screen message"; "$HFPCTL" set lock-message on >/dev/null || echo "  (couldn't - turn it on in the pane)";;
+      esac
+    done < "$STATE"
+    rm -f "$STATE"
+  fi
+  echo
+  echo "Fingerprint is on again. Check it with: hfpctl doctor"
+}
+
+case "${1:-}" in
+  pause) pause ;;
+  resume) resume ;;
+  *) echo "usage: sudo hfpctl pause|resume" >&2; exit 2 ;;
+esac

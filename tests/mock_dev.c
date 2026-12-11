@@ -107,7 +107,7 @@ static void handle(mock_dev *m, const uint8_t *f)
         break;
     }
     case 0x20:                 /* SetMode Image: push the test image frame */
-        if (!m->finger_down && m->base_payload_len)
+        if (!m->finger_down && !m->finger_resting && m->base_payload_len)
             push_frame(m, 0x20, m->base_payload, m->base_payload_len);
         else if (m->img_payload_len)
             push_frame(m, 0x20, m->img_payload, m->img_payload_len);

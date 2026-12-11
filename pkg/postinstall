@@ -43,6 +43,14 @@ if [ -z "$OLD_DR" ] || [ "$OLD_DR" != "$NEW_DR" ]; then
     || echo "note: could not clear the old Accessibility entry (tccutil)"
 fi
 
+# A service or helper switched off earlier (launchctl disable, or "hfpctl pause") stays off across
+# restarts and reinstalls - launchd remembers it. A fresh install means on: clear that note.
+rm -f "$HOME_DIR/paused"
+launchctl enable system/org.hackintoshfp.hfpd 2>/dev/null || true
+for u in $(dscl . -list /Users UniqueID 2>/dev/null | awk '$2 >= 500 {print $2}'); do
+  launchctl enable "gui/$u/org.hackintoshfp.agent" 2>/dev/null || true
+done
+
 launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl kickstart -k system/org.hackintoshfp.hfpd || true
 
 CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || echo 0)"

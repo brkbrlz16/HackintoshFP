@@ -27,6 +27,8 @@ static long now_ms(void)
     return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+long hfp_engine_now_ms(void) { return now_ms(); }
+
 void hfp_engine_init(hfp_engine *e, const hfp_transport *tr, const char *key_path)
 {
     memset(e, 0, sizeof(*e));
@@ -161,8 +163,10 @@ static int open_transport(hfp_engine *e)
 
 static void note_cb(void *ctx, int n)
 {
-    void **pair = ctx;                     /* { hfp_event_fn, user ctx } */
+    void **pair = ctx;                     /* { hfp_event_fn, user ctx, engine (or NULL) } */
     hfp_event_fn fn = (hfp_event_fn)(uintptr_t)pair[0];
+    if (n == FP_NOTE_NO_FINGER && pair[2])
+        ((hfp_engine *)pair[2])->quiet_recals++;
     if (!fn)
         return;
     hfp_event ev = { 0 };
@@ -226,7 +230,7 @@ int hfp_engine_begin(hfp_engine *e)
     }
 
     if (fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) != 0) {
-        void *pair[2] = { NULL, NULL };
+        void *pair[3] = { NULL, NULL, NULL };
         r = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, pair);
         if (r == -4) {
             if (e->tls) { fp_tls_free(e->tls); e->tls = NULL; }
@@ -290,12 +294,28 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
 {
     static uint8_t img16[FP_IMG16_BYTES];
     uint16_t size = 0;
-    void *pair[2] = { (void *)(uintptr_t)ev, ctx };
-    int r = fp_capture_press(e->tls, &e->io, &e->st, img16, &size, total_ms,
+    void *pair[3] = { (void *)(uintptr_t)ev, ctx, e };
+    long start = now_ms();
+    int r = -2;
+    e->polled = 0;
+    /* right after a touch woke the Mac: look by taking pictures first (see poll_until_ms) */
+    if (e->poll_until_ms && start < e->poll_until_ms) {
+        long win = e->poll_until_ms - start;
+        if (win > total_ms) win = total_ms;
+        r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win, &e->poll_need_lift);
+        if (r == 0) e->polled = 1;
+        if (r == -1 || now_ms() >= e->poll_until_ms) e->poll_until_ms = 0;   /* window over */
+        total_ms -= (int)(now_ms() - start);
+    }
+    if (r != 0 && r != -3 && r != -4 && !e->cancel) {
+        if (total_ms < 1000) return HFP_E_TIMEOUT;
+        r = fp_capture_press(e->tls, &e->io, &e->st, img16, &size, total_ms,
                              e->press_quiet_ms, note_cb, pair);
+    }
     if (r == -4 || e->cancel) return HFP_E_CANCELLED;
     if (r == -3) return HFP_E_IO;
     if (r != 0 || size != FP_IMG16_BYTES) return HFP_E_TIMEOUT;
+    e->finger_ms = now_ms();
     save_base(e);
     fp_img16_to8_sigfm(img16, e->st.img_base_valid ? e->st.img_base : NULL,
                        FP_IMG_W, FP_IMG_H, 1, gray8);
@@ -305,6 +325,8 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
 static void wait_lift(hfp_engine *e, hfp_event_fn ev, void *ctx)
 {
     emit(ev, ctx, HFP_EV_LIFT, 0, 0, 0, NULL);
+    if (e->polled)
+        return;                  /* found by a picture: the next picture waits for the lift */
     fp_fdt_wait_finger_up(e->tls, &e->io, &e->st, 10000);
     if (e->io.sleep_ms && !e->cancel) e->io.sleep_ms(e->io.ctx, 300);
 }

@@ -39,6 +39,8 @@ int hfp_policy_check(const hfp_policy *p, uid_t uid, int64_t now)
     const hfp_pol_user *e = find((hfp_policy *)p, uid, 0);
     if (!e || e->last_password <= 0)
         return HFP_POL_RESTART;
+    if (e->logged_out)
+        return HFP_POL_LOGOUT;
     if (e->failures >= HFP_POLICY_MAX_FAILS)
         return HFP_POL_ATTEMPTS;
     if (now - e->last_password > HFP_POLICY_PW_SECS || now < e->last_password - 300)
@@ -52,6 +54,7 @@ const char *hfp_policy_reason(int code)
     case HFP_POL_RESTART:  return HFP_REASON_RESTART;
     case HFP_POL_48H:      return HFP_REASON_48H;
     case HFP_POL_ATTEMPTS: return HFP_REASON_ATTEMPTS;
+    case HFP_POL_LOGOUT:   return HFP_REASON_LOGOUT;
     default:               return NULL;
     }
 }
@@ -61,6 +64,14 @@ void hfp_policy_password_ok(hfp_policy *p, uid_t uid, int64_t now)
     hfp_pol_user *e = find(p, uid, 1);
     e->last_password = now > 0 ? now : 1;
     e->failures = 0;
+    e->logged_out = 0;
+}
+
+void hfp_policy_logout(hfp_policy *p, uid_t uid)
+{
+    hfp_pol_user *e = find(p, uid, 0);
+    if (e && e->last_password > 0)
+        e->logged_out = 1;
 }
 
 void hfp_policy_matched(hfp_policy *p, uid_t uid)
@@ -79,6 +90,8 @@ int hfp_policy_failed(hfp_policy *p, uid_t uid, int64_t now)
 }
 
 #define POL_MAGIC 0x504C4648u   /* "HFLP" */
+/* the saved records keep 0.14.0's size (logged_out took the padding) */
+_Static_assert(sizeof(hfp_pol_user) == 24, "policy record size changed: bump POL_MAGIC");
 
 int hfp_policy_save(const char *path, const hfp_policy *p)
 {

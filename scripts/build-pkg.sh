@@ -2,7 +2,7 @@
 # build-pkg.sh - package the daemon as an installer (.pkg). Run after `make daemon`.
 #
 # Installs:
-#   /usr/local/hack-touchid/bin/  hfpd hfpctl hfp-sudo hfp-admin hfp-sign hfp-uninstall
+#   /usr/local/hack-touchid/bin/  hfpd hfpctl hfp-sudo hfp-admin hfp-sign hfp-uninstall hfp-service
 #                                 hfp-pamcheck hfp-authcheck
 #   /usr/local/hack-touchid/lib/  libs/ (OpenCV for hfpd)
 #   /Library/Security/HackintoshFP/pam_hfp.so    the sudo module: outside the folder above, so
@@ -27,7 +27,7 @@ PAMDIR="$R/Library/Security/HackintoshFP"
 mkdir -p "$H/bin" "$H/lib/libs" "$R/Library/LaunchDaemons" "$R/Library/LaunchAgents" \
          "$R/Library/Security/SecurityAgentPlugins" "$PAMDIR"
 cp build/hfpd build/hfpctl build/hfp-pamcheck build/hfp-authcheck "$H/bin/"
-cp scripts/hfp-sudo scripts/hfp-admin scripts/hfp-sign scripts/hfp-uninstall "$H/bin/"
+cp scripts/hfp-sudo scripts/hfp-admin scripts/hfp-sign scripts/hfp-uninstall scripts/hfp-service "$H/bin/"
 cp build/pam_hfp.so "$PAMDIR/"
 cp launchd/org.hackintoshfp.hfpd.plist "$R/Library/LaunchDaemons/"
 cp launchd/org.hackintoshfp.agent.plist "$R/Library/LaunchAgents/"

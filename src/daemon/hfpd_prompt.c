@@ -101,3 +101,12 @@ void hfp_prompt_close(hfp_prompt *p)
     CFRelease(p->button);
     free(p);
 }
+
+void hfp_notice(const char *header, const char *message)
+{
+    CFStringRef h = cfstr(header), m = cfstr(message), ok = cfstr("OK");
+    CFUserNotificationDisplayNotice(0, kCFUserNotificationNoteAlertLevel, NULL, NULL, NULL, h, m, ok);
+    CFRelease(h);
+    CFRelease(m);
+    CFRelease(ok);
+}

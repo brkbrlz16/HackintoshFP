@@ -8,6 +8,10 @@
  * SET_CONTROL_LINE_STATE (DTR+RTS) - Rockytkg docs/protocol.md 1.2.
  * On macOS, AppleUSBCDCCompositeDevice sits on the device but no driver
  * attaches to the interfaces, so they can be claimed from user space.
+ *
+ * Interface 0 isn't needed for commands. It's only claimed when nothing else has it: taking it
+ * from a macOS driver ("detach") re-enumerates the whole device on macOS, which costs time and
+ * power. Only if the reader then refuses the CDC set-up is that done after all.
  */
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +45,12 @@ static int cdc_activate(libusb_device_handle *h)
 static int claim(libusb_device_handle *h, int iface, int required)
 {
     int r = libusb_kernel_driver_active(h, iface);
+    if (r == 1 && !required) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[usb] a macOS driver holds interface %d - leaving it (not needed)\n", iface);
+        return LIBUSB_ERROR_BUSY;
+    }
     if (r == 1) {
         fprintf(stderr, "[usb] a macOS driver holds interface %d, trying to detach\n", iface);
         r = libusb_detach_kernel_driver(h, iface);
@@ -185,8 +195,6 @@ int fp_usb_open(fp_io *io, char *desc, size_t desc_len)
     }
 
     u->claimed0 = claim(u->h, 0, 0) == 0;
-    if (!u->claimed0)
-        fprintf(stderr, "[usb] note: interface 0 not claimed (not needed for commands)\n");
     if (claim(u->h, 1, 1) != 0) {
         libusb_close(u->h);
         libusb_exit(u->ctx);
@@ -195,7 +203,12 @@ int fp_usb_open(fp_io *io, char *desc, size_t desc_len)
     }
     u->claimed1 = 1;
     find_endpoints(u);
-    cdc_activate(u->h);
+    if (cdc_activate(u->h) != 0 && !u->claimed0) {
+        /* the set-up went to interface 0: take it after all (re-enumerates on macOS) */
+        fprintf(stderr, "[usb] CDC set-up failed without interface 0 - taking it from its driver\n");
+        u->claimed0 = claim(u->h, 0, 1) == 0;
+        cdc_activate(u->h);
+    }
 
     io->ctx = u;
     io->write = usb_write;

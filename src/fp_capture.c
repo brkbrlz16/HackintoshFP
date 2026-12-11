@@ -200,6 +200,8 @@ int fp_parse_image_payload(const uint8_t *p, uint16_t plen,
  * set) decrypted B0 records. Accumulator carries partial TLS payloads. */
 struct acc { uint8_t buf[3 + 0x6C00]; size_t len; };
 
+unsigned fp_capture_frames;      /* every frame the reader sent (diagnostics) */
+
 static int acc_take(struct acc *a, uint8_t *out, uint16_t *outlen, uint16_t cap)
 {
     if (a->len < 3)
@@ -232,6 +234,7 @@ static int next_payload(fp_tls *tls, fp_io *io, struct acc *a,
         int r = fp_read_frame(io, frame, &flen, slice);
         if (r == FP_IO_ERROR) return FP_IO_ERROR;    /* -> -3 for the callers, never -4 */
         if (r < 0) { deadline -= slice; continue; }
+        fp_capture_frames++;
         if (flen < 5)
             continue;
         if (tls && frame[0] == 0xB0) {
@@ -608,6 +611,40 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             return c;
         if (note) note(ctx, FP_NOTE_READY);
     }
+}
+
+/* Look for a finger by taking pictures, without the reader's finger detection: right after a
+ * touch woke the Mac the reader's own detection may not report (the finger that woke it is
+ * already there, or the detection is still in the state the touch left it in). A picture
+ * always answers. *need_lift: a finger must be seen gone first (after the last poll capture),
+ * so one resting finger isn't taken again and again. */
+int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                           uint8_t *img16, uint16_t *size, int tmo_ms, int *need_lift)
+{
+    if (!st->img_base_valid)
+        return -1;                     /* nothing to compare a picture with */
+    long end = mono_ms() + (tmo_ms > 0 ? tmo_ms : 1000);
+    fdt_acc.len = 0;
+    while (mono_ms() < end) {
+        if (io->cancel && *io->cancel)
+            return -4;
+        uint16_t sz = 0;
+        int r = fp_capture_image_direct(tls, io, img16, &sz, 1500);
+        if (r == -4) return -4;
+        if (r == -3) return -3;
+        if (r == 0 && sz == FP_IMG16_BYTES) {
+            int v = fp_fdt_check_finger(st, img16);
+            if (v == 1 && !*need_lift) {
+                *size = sz;
+                *need_lift = 1;
+                return 0;
+            }
+            if (v == 0 || v == 2)
+                *need_lift = 0;        /* nothing on the reader now */
+        }
+        pause_ms(io, 120);
+    }
+    return -2;
 }
 
 int fp_fdt_prepare_sleep(fp_io *io, fp_sensor_state *st, int arm)

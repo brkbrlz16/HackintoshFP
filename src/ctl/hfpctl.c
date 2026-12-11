@@ -13,6 +13,9 @@
  *   hfpctl password set|check|clear     the stored login password the lock screen and
  *                                       admin dialogs use (System keychain, root-only)
  *   sudo hfpctl repair                  re-pair the reader now if Windows took it
+ *   sudo hfpctl pause                   switch everything off for now (remembers the switches)
+ *   sudo hfpctl resume                  switch it all back on - also repairs a service or helper
+ *                                       that was left switched off in launchd
  *   -u USER (root only)  act for another user
  *
  * Exit codes: 0 ok / match, 1 failed / no match, 2 usage, 3 daemon not reachable.
@@ -23,6 +26,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <readpassphrase.h>
+#include <sys/stat.h>
 #include <xpc/xpc.h>
 #include <dispatch/dispatch.h>
 #include "hfp-protocol.h"
@@ -123,8 +127,39 @@ static void usage(void)
     fprintf(stderr,
         "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
         "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n"
-        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs|wake-touch on|off\n"
-        "              | calibrate | doctor | debug [on|off]\n");
+        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs|wake-touch|usb-suspend on|off\n"
+        "              | calibrate | doctor | debug [on|off] | pause | resume\n");
+}
+
+/* The service doesn't answer: say why, from launchd's point of view, and what fixes it. */
+static void explain_no_service(void)
+{
+    static const char *plist = "/Library/LaunchDaemons/" HFP_SERVICE_NAME ".plist";
+    struct stat sb;
+    if (stat(plist, &sb) != 0 || stat(HFP_HOME "/bin/hfpd", &sb) != 0) {
+        fprintf(stderr, "The fingerprint service (hfpd) isn't installed. Install the HackintoshFP package.\n");
+        return;
+    }
+    int disabled = 0;
+    char line[512];
+    FILE *f = popen("/bin/launchctl print-disabled system 2>/dev/null", "r");
+    if (f) {
+        while (fgets(line, sizeof(line), f))
+            if (strstr(line, "\"" HFP_SERVICE_NAME "\"") &&
+                (strstr(line, "=> disabled") || strstr(line, "=> true")))
+                disabled = 1;
+        pclose(f);
+    }
+    int paused = stat(HFP_HOME "/paused", &sb) == 0;
+    if (paused)
+        fprintf(stderr, "The fingerprint service is paused (sudo hfpctl pause).\n");
+    else if (disabled)
+        fprintf(stderr, "The fingerprint service is switched off in launchd, so it stays stopped - "
+                        "even after a restart.\n");
+    else
+        fprintf(stderr, "The fingerprint service (hfpd) isn't running: not loaded, or it stopped "
+                        "(see /Library/Logs/HackintoshFP/hfpd.log).\n");
+    fprintf(stderr, "To turn it back on: sudo hfpctl resume\n");
 }
 
 int main(int argc, char **argv)
@@ -138,6 +173,14 @@ int main(int argc, char **argv)
     if (argi >= argc) { usage(); return 2; }
     const char *cmd = argv[argi++];
     if (!strcmp(cmd, "--version")) { printf("hfpctl %s\n", HFP_VERSION); return 0; }
+    if (!strcmp(cmd, "pause") || !strcmp(cmd, "resume")) {
+        /* launchd and the system files: done by a script, as root, with or without the service */
+        if (geteuid() != 0) { fprintf(stderr, "run with sudo: sudo hfpctl %s\n", cmd); return 2; }
+        char *const args[] = { (char *)"hfp-service", (char *)cmd, NULL };
+        execv(HFP_HOME "/bin/hfp-service", args);
+        perror(HFP_HOME "/bin/hfp-service");
+        return 1;
+    }
 
     connect_daemon();
     xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
@@ -240,8 +283,7 @@ int main(int argc, char **argv)
     xpc_object_t r = call(m);
     xpc_release(m);
     if (!r) {
-        fprintf(stderr, "The fingerprint service (hfpd) isn't running. "
-                        "Install it, or: sudo launchctl kickstart -k system/%s\n", HFP_SERVICE_NAME);
+        explain_no_service();
         return 3;
     }
     if (!xpc_dictionary_get_bool(r, HFP_KEY_OK))
@@ -281,6 +323,8 @@ int main(int argc, char **argv)
     } else if (!strcmp(cmd, "enroll")) {
         printf("\nEnrolled '%s' (id %lld).\n", xpc_dictionary_get_string(r, HFP_KEY_LABEL),
                (long long)xpc_dictionary_get_int64(r, HFP_KEY_ID));
+        printf("Choose what it's used for in System Settings > Fingerprint & Password, or e.g.:\n"
+               "  hfpctl set unlock on      (every switch starts off)\n");
     } else if (!strcmp(cmd, "verify")) {
         if (xpc_dictionary_get_bool(r, HFP_KEY_MATCHED)) {
             printf("MATCH: '%s' (score %lld)\n", xpc_dictionary_get_string(r, HFP_KEY_LABEL),
@@ -297,6 +341,7 @@ int main(int argc, char **argv)
             { HFP_SET_SUDO,         "sudo in Terminal           " },
             { HFP_SET_LOCK_MESSAGE, "lock-screen message        " },
             { HFP_SET_WAKE,         "wake from sleep by touch   " },
+            { HFP_SET_USB_SUSPEND,  "USB suspend while unused   " },
         };
         for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
             printf("%s: %s\n", rows[i].label, xpc_dictionary_get_bool(r, rows[i].key) ? "on" : "off");

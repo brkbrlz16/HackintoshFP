@@ -41,6 +41,9 @@
 #include <membership.h>
 #include "fp_usb.h"
 #include "fp_enroll.h"
+#include "fp_capture.h"
+#include "hfp_logrotate.h"
+#include <utmpx.h>
 
 /* ------------------------------------------------------------------ log */
 
@@ -114,6 +117,7 @@ static unsigned g_op_gen;                     /* main queue */
 static pthread_mutex_t g_misc_lock = PTHREAD_MUTEX_INITIALIZER;
 static uid_t  g_finger_unlock_uid = (uid_t)-1;
 static time_t g_finger_unlock_at;
+static long   g_finger_unlock_ms;            /* CLOCK_MONOTONIC ms of that match (timing log) */
 
 /* the last admin approval, for follow-up requests from the same app (g_misc_lock) */
 static struct {
@@ -210,17 +214,88 @@ static int admin_enabled(void)
     return on;
 }
 
+/* ------------------------------------------------------------ stored password out of date */
+
+/* Users whose stored login password no longer works (they changed their login password). Main
+ * queue. The lock screen then doesn't wait for a finger at all (typing it would fail), the
+ * lock-screen hint goes, and the person is told once in a while to update it. */
+static struct { uid_t uid; int outdated; time_t told; } g_pwstate[16];
+
+static int pwstate_slot(uid_t uid, int create)
+{
+    int free_i = -1;
+    for (int i = 0; i < 16; i++) {
+        if (g_pwstate[i].uid == uid && (g_pwstate[i].outdated || g_pwstate[i].told)) return i;
+        if (free_i < 0 && !g_pwstate[i].outdated && !g_pwstate[i].told) free_i = i;
+    }
+    if (!create || free_i < 0) return -1;
+    g_pwstate[free_i].uid = uid;
+    return free_i;
+}
+
+static int pw_outdated(uid_t uid)
+{
+    int i = pwstate_slot(uid, 0);
+    return i >= 0 && g_pwstate[i].outdated;
+}
+
+/* Main queue. Tells the person (an on-screen notice) at most every 4 hours. */
+static void pw_mark(uid_t uid, int outdated, const char *how)
+{
+    int i = pwstate_slot(uid, outdated);
+    if (i < 0) return;
+    int was = g_pwstate[i].outdated;
+    g_pwstate[i].outdated = outdated;
+    if (!outdated) {
+        if (was) logf_("stored password of uid %u works again (%s)", (unsigned)uid, how);
+        g_pwstate[i].told = 0;
+        return;
+    }
+    if (!was) logf_("stored password of uid %u no longer works (%s): fingerprint unlock paused until "
+                    "it's updated", (unsigned)uid, how);
+    hfp_console cs = hfp_console_get();
+    if (cs.uid == uid && !cs.locked && time(NULL) - g_pwstate[i].told > 4 * 3600) {
+        g_pwstate[i].told = time(NULL);
+        hfp_notice("Fingerprint unlock is paused",
+                   "Your login password has changed, so the copy the lock screen types for you no "
+                   "longer works.\n\nTo use your fingerprint again, open System Settings > "
+                   "Fingerprint & Password and click Update next to \"Login password for the lock "
+                   "screen\" (or run: hfpctl password set).");
+    }
+}
+
+/* After the password was used (login, unlock): is the stored copy still right? Off the main
+ * queue (PAM takes a moment). */
+static void check_stored_password_later(uid_t uid, const char *why)
+{
+    struct passwd *pw = getpwuid(uid);
+    if (!pw || !hfp_secret_exists(pw->pw_name))
+        return;
+    char *name = strdup(pw->pw_name);
+    if (!name)
+        return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        char *spw = hfp_secret_load(name, NULL);
+        int ok = spw && hfp_check_password(name, spw);
+        int known = spw != NULL;
+        hfp_secret_free(spw);
+        free(name);
+        if (known)
+            dispatch_async(q_main, ^{ pw_mark(uid, !ok, why); });
+    });
+}
+
 /* ------------------------------------------------------------ lock-screen message */
 
 #define LM_NORMAL "\xF0\x9F\xAB\x86 Touch the fingerprint reader to unlock"
 #define LM_PASSWORD "\xF0\x9F\xAB\x86 Your password is required to turn on fingerprint unlock"
-#define LM_MISS "\xF0\x9F\xAB\x86 Not recognised. Try again."
+#define LM_MISS_OLD "\xF0\x9F\xAB\x86 Not recognised. Try again."   /* 0.13: recognised, never written */
 
 static char   g_lm_last[256];    /* main queue: what we last wrote ("" = none of ours) */
 
 static int lm_ours(const char *t)
 {
-    return !strcmp(t, LM_NORMAL) || !strcmp(t, LM_PASSWORD) || !strcmp(t, LM_MISS);
+    return !strcmp(t, LM_NORMAL) || !strcmp(t, LM_PASSWORD) || !strcmp(t, LM_MISS_OLD);
 }
 
 /* The person's own message from before we took over (NULL when there was none). */
@@ -261,8 +336,17 @@ static void lm_write(const char *text)
     }
 }
 
-/* Keep the message in step with Touch ID's rules. Main queue, every second. */
-static void lm_update(void)
+static int pw_outdated(uid_t uid);
+
+/* Keep the message in step with Touch ID's rules. Main queue, every second.
+ * macOS reads the message once, as the screen locks, and never redraws it while locked. So it's
+ * only changed while the screen is unlocked, to what will be true when it next locks:
+ *   - "Touch the fingerprint reader to unlock" when a finger can unlock;
+ *   - "Your password is required..." when it's switched on but Touch ID's rules want the
+ *     password (48 hours, a logout);
+ *   - the person's own message (or none) when fingerprint unlock can't be used at all, and at
+ *     the login window (macOS says itself that the password is needed there). */
+static void lm_update(hfp_console now)
 {
     if (!hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0))
         return;
@@ -281,22 +365,23 @@ static void lm_update(void)
         snprintf(g_lm_last, sizeof(g_lm_last), "%s", cur);
     }
 
-    const char *want = LM_PASSWORD;           /* login window: after a restart */
-    uid_t u = g_console.uid;
-    if (u != HFP_NO_CONSOLE_USER) {
-        struct passwd *pw = getpwuid(u);
-        hfp_finger f[1];
-        int ready = pw && hfp_store_list(u, f, 1) > 0 && user_setting(u, HFP_SET_UNLOCK, 1) &&
-                    hfp_secret_exists(pw->pw_name);
-        int st = ready ? policy_state(u) : HFP_POL_OK;
-        if (!ready)
-            want = lm_original();          /* can't unlock by fingerprint at all */
-        else if (st == HFP_POL_OK)
-            want = LM_NORMAL;      /* macOS reads it once per lock: a "miss" text would never show */
-        else
-            want = LM_PASSWORD;            /* restart / 48 hours / too many attempts */
+    uid_t u = now.uid;
+    if (u == HFP_NO_CONSOLE_USER) {
+        lm_write(lm_original());           /* login window: macOS asks for the password itself */
+        return;
     }
-    lm_write(want);
+    if (now.locked)
+        return;                            /* already shown: a change now would never appear */
+    struct passwd *pw = getpwuid(u);
+    hfp_finger f[1];
+    int ready = pw && hfp_store_list(u, f, 1) > 0 && user_setting(u, HFP_SET_UNLOCK, 0) &&
+                hfp_secret_exists(pw->pw_name) && !pw_outdated(u) && g_device_ok != 0;
+    if (!ready)
+        lm_write(lm_original());           /* can't unlock by fingerprint at all */
+    else if (policy_state(u) == HFP_POL_OK)
+        lm_write(LM_NORMAL);
+    else
+        lm_write(LM_PASSWORD);             /* 48 hours / logout (a restart: login window above) */
 }
 
 static void lm_enable(int on)
@@ -312,7 +397,7 @@ static void lm_enable(int on)
         hfp_settings_set(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, "1");
         g_lm_last[0] = 1;             /* force a write */
         g_lm_last[1] = 0;
-        lm_update();
+        lm_update(hfp_console_get());
     } else {
         hfp_settings_set(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, "0");
         hfp_lw_text_set(lm_original());
@@ -477,22 +562,53 @@ static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, con
 /* ---------------------------------------------------------- sensor ops */
 
 static int usage_last_hour(void);
-static volatile int g_usb_suspended;   /* the usb-suspend experiment suspended the reader */
+static int suspended_last_hour(void);
+static volatile int g_usb_suspended;   /* hfpd suspended the reader (sensor queue) */
 
+/* USB suspend (default on): while nothing needs the reader, its USB device is suspended - and
+ * with it the whole XHC1 controller, the reader being its only device. The next request opens it
+ * again (usb_open resumes it first). */
+static int usb_suspend_on(void)
+{
+    return hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 1);
+}
+
+/* Sensor queue, with the reader closed. 1 = suspended now. */
+static int usb_suspend_now(const char *why)
+{
+    static int fails;
+    if (g_engine.open || !usb_suspend_on())
+        return 0;
+    int ps = hfp_usb_power_state();
+    if (ps < 0)
+        return 0;                              /* no reader */
+    if (ps < 2) { g_usb_suspended = 1; return 1; }
+    int sr = hfp_usb_suspend(1);
+    if (sr == 0) {
+        g_usb_suspended = 1;
+        fails = 0;
+        return 1;
+    }
+    if (fails++ < 3)
+        logf_("%s: USB suspend failed (%d) - the reader stays powered", why, sr);
+    return 0;
+}
+
+/* Sensor queue: a few seconds after the reader was last used (or appeared: startup, wake),
+ * let go of it and suspend it. */
 static void schedule_idle_close(void)
 {
-    unsigned gen = ++g_idle_gen;                    /* sensor queue */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), q_sensor, ^{
-        if (gen == g_idle_gen && g_engine.open) {
+    unsigned gen = ++g_idle_gen;
+    int delay = usb_suspend_on() ? 5 : 20;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_SEC), q_sensor, ^{
+        if (gen != g_idle_gen)
+            return;
+        int was_open = g_engine.open;
+        if (was_open)
             hfp_engine_end(&g_engine);
-            logf_("idle: reader released");
-            if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 0)) {
-                int sr = hfp_usb_suspend(1);
-                g_usb_suspended = sr == 0;
-                logf_("idle: USB suspend (experimental) %s (%d); power state now %d",
-                      sr == 0 ? "done" : "failed", sr, hfp_usb_power_state());
-            }
-        }
+        int susp = usb_suspend_now("idle");
+        if (was_open)
+            logf_("idle: reader released%s", susp ? " and suspended" : "");
     });
 }
 
@@ -590,12 +706,15 @@ static void release_password(op *o)
         hfp_secret_free(pw);
         reply_error(o->conn, o->req, HFP_ERR_PASSWORD_OUTDATED,
                     "the stored password no longer works - run: hfpctl password set");
+        uid_t u = o->uid;
+        dispatch_async(q_main, ^{ pw_mark(u, 1, "a finger matched, but the stored password failed"); });
         return;
     }
     if (!autofill) {
         pthread_mutex_lock(&g_misc_lock);
         g_finger_unlock_uid = o->uid;
         g_finger_unlock_at = time(NULL);
+        g_finger_unlock_ms = hfp_engine_now_ms();
         pthread_mutex_unlock(&g_misc_lock);
     }
     xpc_object_t rep = reply_new(o->req);
@@ -628,6 +747,7 @@ static void release_admin_password(op *o, uid_t uid)
     if (!hfp_check_password(name, pw)) {
         hfp_secret_free(pw);
         reply_error(o->conn, o->req, HFP_ERR_PASSWORD_OUTDATED, "the stored password of %s no longer works", name);
+        dispatch_async(q_main, ^{ pw_mark(uid, 1, "an admin finger matched, but the stored password failed"); });
         return;
     }
     xpc_object_t rep = reply_new(o->req);
@@ -685,9 +805,15 @@ static int pause_cb(void *ctx)
     return HFP_E_TIMEOUT;
 }
 
+static int  g_wake_armed;          /* main queue: the reader watched for a touch over this sleep */
+static long g_wake_ms;             /* CLOCK_MONOTONIC ms of the last wake (timing log) */
+
 static void run_op(op *o)
 {
     int r = 0;
+    long t_wait = hfp_engine_now_ms();
+    unsigned frames0 = fp_capture_frames;
+    g_engine.quiet_recals = 0;
     /* sudo touch /usr/local/hack-touchid/debug-images: keep every image in the log folder */
     if (access(HFP_HOME "/debug-images", F_OK) == 0)
         snprintf(g_engine.dump_dir, sizeof(g_engine.dump_dir), "%s/images", HFP_LOG_DIR);
@@ -787,6 +913,15 @@ static void run_op(op *o)
                                   fail_cb, o, &match, &score);
             if (r == 0 && match >= 0) {
                 hfp_cand *m = &cands[match];
+                if (o->kind == OP_UNLOCK || o->kind == OP_AUTOFILL) {
+                    long now = hfp_engine_now_ms(), since_wake = now - g_wake_ms;
+                    char extra[64] = "";
+                    if (g_wake_ms && since_wake < 120000)
+                        snprintf(extra, sizeof(extra), ", %.1f s after wake", since_wake / 1000.0);
+                    logf_("%s: finger read %.1f s after it started waiting%s, matched in %ld ms%s",
+                          op_name(o->kind), (g_engine.finger_ms - t_wait) / 1000.0,
+                          g_engine.polled ? " (by picture)" : "", now - g_engine.finger_ms, extra);
+                }
                 if (m->dirty && hfp_store_save(m->uid, m->id, &m->t) == 0)
                     logf_("learned a new area of finger %d (uid %u)", m->id, (unsigned)m->uid);
                 pthread_mutex_lock(&g_policy_lock);
@@ -828,6 +963,19 @@ static void run_op(op *o)
         }
         for (int i = 0; i < n; i++)
             fp_tmpl_free(&cands[i].t);
+    }
+    /* Nothing felt for a long time, not even after measuring the empty reader again: start a
+     * fresh session next time (USB, sensor setup, encryption), in case the reader stopped
+     * reporting touches. Costs about a second at the lock screen, once a minute. */
+    if (r == HFP_E_TIMEOUT && g_engine.quiet_recals > 0 && g_engine.open) {
+        static time_t last_said;
+        hfp_engine_end(&g_engine);
+        if (time(NULL) - last_said > 1800) {
+            last_said = time(NULL);
+            logf_("%s: no touch felt for %ld s (%u messages from the reader) - reconnecting it "
+                  "in case it stopped reporting touches (said at most every 30 min)",
+                  op_name(o->kind), (hfp_engine_now_ms() - t_wait) / 1000, fp_capture_frames - frames0);
+        }
     }
     g_device_ok = g_engine.open ? 1 : (r == HFP_E_NO_DEVICE ? 0 : g_device_ok);
     if (r == HFP_E_IO || r == HFP_E_TLS || r == HFP_E_PAIRING || r == HFP_E_NO_DEVICE) {
@@ -1101,6 +1249,7 @@ static void do_password_set(xpc_connection_t c, xpc_object_t req)
         return;
     }
     logf_("stored the login password of %s (lock screen / admin dialogs)", name);
+    pw_mark(uid, 0, "updated");
     reply_send(c, reply_new(req));
 }
 
@@ -1113,6 +1262,7 @@ static void do_password_check(xpc_connection_t c, xpc_object_t req)
     if (stored) {
         char *pw = hfp_secret_load(name, NULL);
         valid = pw && hfp_check_password(name, pw);
+        if (pw) pw_mark(uid, !valid, "checked");
         hfp_secret_free(pw);
     }
     xpc_object_t r = reply_new(req);
@@ -1185,13 +1335,18 @@ static void do_unlock(xpc_connection_t c, xpc_object_t req)
         reply_error(c, req, HFP_ERR_NOT_LOCKED, "the screen is not locked for uid %u", (unsigned)euid);
         return;
     }
-    if (!user_setting(euid, HFP_SET_UNLOCK, 1)) {
+    if (!user_setting(euid, HFP_SET_UNLOCK, 0)) {
         reply_error(c, req, HFP_ERR_DISABLED, "fingerprint unlock is switched off");
         return;
     }
     struct passwd *pw = getpwuid(euid);
     if (!pw || !hfp_secret_exists(pw->pw_name)) {
         reply_error(c, req, HFP_ERR_NO_PASSWORD, "no stored password - run: hfpctl password set");
+        return;
+    }
+    if (pw_outdated(euid)) {                    /* it would be typed and fail: don't ask for a finger */
+        reply_error(c, req, HFP_ERR_PASSWORD_OUTDATED,
+                    "the stored password no longer works - update it in Fingerprint & Password");
         return;
     }
     int st = policy_state(euid);
@@ -1316,14 +1471,14 @@ static void do_settings_get(xpc_connection_t c, xpc_object_t req)
     xpc_object_t r = reply_new(req);
     hfp_finger f[HFP_FINGERS_MAX];
     int nf = hfp_store_list(uid, f, HFP_FINGERS_MAX);
-    xpc_dictionary_set_bool(r, HFP_SET_UNLOCK, user_setting(uid, HFP_SET_UNLOCK, 1) != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_UNLOCK, user_setting(uid, HFP_SET_UNLOCK, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_AUTOFILL, user_setting(uid, HFP_SET_AUTOFILL, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_LOCK_MESSAGE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_SUDO, sudo_enabled() != 0);
     xpc_dictionary_set_bool(r, HFP_SET_ADMIN, admin_enabled() != 0);
     xpc_dictionary_set_bool(r, HFP_SET_WAKE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_USB_SUSPEND,
-                            hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 0) != 0);
+                            usb_suspend_on() != 0);
     xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, hfp_secret_exists(name) != 0);
     xpc_dictionary_set_bool(r, HFP_KEY_IS_ADMIN, user_is_admin(uid) != 0);
     xpc_dictionary_set_int64(r, HFP_KEY_FINGER_COUNT, nf > 0 ? nf : 0);
@@ -1427,8 +1582,17 @@ static void do_settings_set(xpc_connection_t c, xpc_object_t req)
             reply_error(c, req, HFP_ERR_STORAGE, "could not save the setting");
             return;
         }
-        logf_("%s %s (by %s)", is_wake ? "wake by touch" : "USB suspend (experimental)",
-              on ? "on" : "off", name);
+        logf_("%s %s (by %s)", is_wake ? "wake by touch" : "USB suspend", on ? "on" : "off", name);
+        if (is_susp)
+            dispatch_async(q_sensor, ^{
+                if (on) {
+                    schedule_idle_close();             /* suspended once it's idle */
+                } else if (!g_engine.open) {
+                    int ps = hfp_usb_power_state();
+                    if (g_usb_suspended || (ps >= 0 && ps < 2)) hfp_usb_suspend(0);
+                    g_usb_suspended = 0;
+                }
+            });
         reply_send(c, reply_new(req));
     } else if (is_lm) {
         lm_enable(on);
@@ -1463,6 +1627,11 @@ static void do_autofill(xpc_connection_t c, xpc_object_t req)
     struct passwd *pw = getpwuid(euid);
     if (!pw || !hfp_secret_exists(pw->pw_name)) {
         reply_error(c, req, HFP_ERR_NO_PASSWORD, "no stored password");
+        return;
+    }
+    if (pw_outdated(euid)) {
+        reply_error(c, req, HFP_ERR_PASSWORD_OUTDATED,
+                    "the stored password no longer works - update it in Fingerprint & Password");
         return;
     }
     int st = policy_state(euid);
@@ -1670,6 +1839,29 @@ static int sudo_local_state(char *bad, size_t cap)
     return on;
 }
 
+/* launchd's view of a job: "disabled" (switched off: kept stopped, even across restarts),
+ * "not loaded" or "loaded". */
+static const char *launchd_state(const char *domain, const char *label)
+{
+    char cmd[300], line[512], want[200];
+    snprintf(want, sizeof(want), "\"%s\"", label);
+    snprintf(cmd, sizeof(cmd), "/bin/launchctl print-disabled %s 2>/dev/null", domain);
+    int disabled = 0;
+    FILE *f = popen(cmd, "r");
+    if (f) {
+        while (fgets(line, sizeof(line), f))
+            if (strstr(line, want) && (strstr(line, "=> disabled") || strstr(line, "=> true")))
+                disabled = 1;
+        pclose(f);
+    }
+    if (disabled)
+        return "disabled";
+    snprintf(cmd, sizeof(cmd), "/bin/launchctl print %s/%s >/dev/null 2>&1", domain, label);
+    return system(cmd) == 0 ? "loaded" : "not loaded";
+}
+
+#define PROMPT_LABEL  "org.hackintoshfp.prompt"       /* HackintoshFPGUI's panel (default name) */
+
 static void do_doctor(xpc_connection_t c, xpc_object_t req)
 {
     uid_t uid; char name[64];
@@ -1711,6 +1903,7 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
         valid = pw && hfp_check_password(name, pw);
         hfp_secret_free(pw);
     }
+    if (stored) pw_mark(uid, !valid, "checked by doctor");
     if (!stored) check_add(arr, "stored password", "warn", "hfpctl password set",
                            "none - the lock screen, admin requests and password prompts need it");
     else if (!valid) check_add(arr, "stored password", "fail", "hfpctl password set",
@@ -1718,21 +1911,47 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
     else check_add(arr, "stored password", "ok", NULL, "stored and valid");
 
     agent_rec *a = agent_for(uid);
-    if (!a) check_add(arr, "lock-screen helper", cs.uid == uid ? "fail" : "info",
+    char dom[32];
+    snprintf(dom, sizeof(dom), "gui/%u", (unsigned)uid);
+    if (!a) {
+        const char *ls = launchd_state(dom, "org.hackintoshfp.agent");
+        const char *lvl = cs.uid == uid ? "fail" : "info";
+        if (!strcmp(ls, "disabled"))
+            check_add(arr, "lock-screen helper", lvl, "sudo hfpctl resume",
+                      "switched off in launchd for %s (it stays stopped, even after a restart)", name);
+        else if (!strcmp(ls, "not loaded"))
+            check_add(arr, "lock-screen helper", lvl,
+                      "launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/org.hackintoshfp.agent.plist",
+                      "not loaded for %s", name);
+        else
+            check_add(arr, "lock-screen helper", lvl,
                       "launchctl kickstart -k gui/$(id -u)/org.hackintoshfp.agent",
-                      "not running for %s", name);
-    else if (!a->ax) check_add(arr, "lock-screen helper", "fail",
+                      "loaded but not connected for %s (starting up, or failing: see "
+                      "~/Library/Logs/HackintoshFP-agent.log)", name);
+    } else if (!a->ax) check_add(arr, "lock-screen helper", "fail",
                                "Privacy & Security > Accessibility: turn on HFP Agent",
                                "running, but Accessibility is off - it can't type");
     else check_add(arr, "lock-screen helper", "ok", NULL, "running, Accessibility allowed");
 
-    if (g_prompt_conn && xpc_connection_get_euid(g_prompt_conn) == uid)
+    if (g_prompt_conn && xpc_connection_get_euid(g_prompt_conn) == uid) {
         check_add(arr, "panel (GUI)", "ok", NULL, "connected");
-    else
+    } else if (access("/Library/LaunchAgents/" PROMPT_LABEL ".plist", F_OK) != 0) {
         check_add(arr, "panel (GUI)", "info", NULL,
-                  "not connected - admin requests and sudo use the small built-in notice");
+                  "not installed - admin requests and sudo use the small built-in notice");
+    } else {
+        const char *ls = launchd_state(dom, PROMPT_LABEL);
+        if (!strcmp(ls, "disabled"))
+            check_add(arr, "panel (GUI)", "warn", "sudo hfpctl resume",
+                      "switched off in launchd (it stays stopped, even after a restart)");
+        else if (!strcmp(ls, "not loaded"))
+            check_add(arr, "panel (GUI)", "warn",
+                      "launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/" PROMPT_LABEL ".plist",
+                      "installed but not loaded");
+        else
+            check_add(arr, "panel (GUI)", "info", NULL, "loaded but not connected (starting up?)");
+    }
 
-    check_add(arr, "unlock", "info", NULL, "%s", user_setting(uid, HFP_SET_UNLOCK, 1) ? "on" : "off");
+    check_add(arr, "unlock", "info", NULL, "%s", user_setting(uid, HFP_SET_UNLOCK, 0) ? "on" : "off");
     check_add(arr, "macOS password prompts", "info", NULL, "%s",
               user_setting(uid, HFP_SET_AUTOFILL, 0) ? "on" : "off");
 
@@ -1766,16 +1985,21 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
     }
 
     {
-        int used = usage_last_hour(), ps = hfp_usb_power_state();
+        int used = usage_last_hour(), susp = suspended_last_hour(), ps = hfp_usb_power_state();
         check_add(arr, "reader use", "info", NULL,
                   "open %d min %d s in the last hour (%d%%); USB power state now: %s", used / 60,
                   used % 60, used * 100 / 3600,
-                  ps < 0 ? "unknown" : ps >= 2 ? "on" : ps == 1 ? "low power" : "off/suspended");
+                  ps < 0 ? "unknown" : ps >= 2 ? "on" : ps == 1 ? "low power (suspended)" : "off");
+        if (usb_suspend_on())
+            check_add(arr, "USB suspend", "info", NULL,
+                      "on: suspended %d min (%d%%) of the last hour - 5 s after each use", susp / 60,
+                      susp * 100 / 3600);
+        else
+            check_add(arr, "USB suspend", "info", NULL, "off: the reader stays powered "
+                      "(sudo hfpctl set usb-suspend on)");
     }
     if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE, 0))
         check_add(arr, "wake by touch", "info", NULL, "on: the reader stays watching during sleep");
-    if (hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 0))
-        check_add(arr, "USB suspend", "info", NULL, "on (experimental): the idle reader is suspended");
 
     if (access(DEBUG_FLAG, F_OK) == 0 || debug_image_count())
         check_add(arr, "debug images", "warn", "sudo hfpctl debug off",
@@ -1880,15 +2104,22 @@ static void peer_gone(xpc_connection_t c)
 
 /* ------------------------------------------------------ console + power */
 
-/* How long the reader was open: seconds per minute for the last hour (main queue, 1 Hz). */
-static unsigned short g_usage[60];
+/* How long the reader was open, and how long it was suspended: seconds per minute for the last
+ * hour (main queue, 1 Hz). */
+static unsigned short g_usage[60], g_susp[60];
 static int g_usage_min = -1;
 
 static void usage_tick(void)
 {
+    static unsigned n;
     int m = (int)((time(NULL) / 60) % 60);
-    if (m != g_usage_min) { g_usage[m] = 0; g_usage_min = m; }
+    if (m != g_usage_min) { g_usage[m] = 0; g_susp[m] = 0; g_usage_min = m; }
     if (g_engine.open && g_usage[m] < 60) g_usage[m]++;
+    /* the reader's real power state, every 5 s (an IORegistry lookup) */
+    if (++n % 5 == 0 && !g_engine.open) {
+        int ps = hfp_usb_power_state();
+        if (ps >= 0 && ps < 2) g_susp[m] = (unsigned short)(g_susp[m] + 5 > 60 ? 60 : g_susp[m] + 5);
+    }
 }
 
 static int usage_last_hour(void)
@@ -1898,6 +2129,39 @@ static int usage_last_hour(void)
     return t;
 }
 
+static int suspended_last_hour(void)
+{
+    int t = 0;
+    for (int i = 0; i < 60; i++) t += g_susp[i];
+    return t;
+}
+
+/* Is this user still logged in (a console session in utmpx)? Fast user switching keeps the
+ * session; logging out ends it. */
+static int user_has_session(uid_t uid)
+{
+    struct passwd *pw = getpwuid(uid);
+    if (!pw)
+        return 0;
+    int found = 0;
+    struct utmpx *u;
+    setutxent();
+    while (!found && (u = getutxent()))
+        found = u->ut_type == USER_PROCESS && !strncmp(u->ut_line, "console", sizeof(u->ut_line)) &&
+                !strncmp(u->ut_user, pw->pw_name, sizeof(u->ut_user));
+    endutxent();
+    return found;
+}
+
+static void check_stored_password_later(uid_t uid, const char *why);
+
+/* Keep the log a sensible size: hfpd.log -> .1 -> .2 -> .3 (launchd opened the file for us, so
+ * point stdout/stderr at the fresh one ourselves). */
+static void log_rotate_check(void)
+{
+    hfp_log_rotate(HFP_LOG_DIR "/hfpd.log", 2 * 1024 * 1024, 3, 1);
+}
+
 static void console_poll(void)
 {
     hfp_console now = hfp_console_get();
@@ -1905,31 +2169,53 @@ static void console_poll(void)
     static unsigned ticks;
     if (++ticks % 60 == 1)
         debug_cleanup();
-    lm_update();
+    if (ticks % 600 == 2)
+        log_rotate_check();
+    lm_update(now);
     usage_tick();
     if (now.uid == was.uid && now.locked == was.locked)
         return;
     g_console = now;
+    if (was.uid != HFP_NO_CONSOLE_USER && now.uid != was.uid) {
+        /* left the console: logged out, or another user switched in. Logging out ends the
+         * session (utmpx); check once loginwindow has had a moment to record it. */
+        uid_t gone = was.uid;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), q_main, ^{
+            if (user_has_session(gone) || g_console.uid == gone)
+                return;
+            pthread_mutex_lock(&g_policy_lock);
+            hfp_policy_logout(&g_policy, gone);
+            policy_save_locked();
+            pthread_mutex_unlock(&g_policy_lock);
+            logf_("uid %u logged out: fingerprint waits for the password again", (unsigned)gone);
+        });
+    }
     if (now.uid == HFP_NO_CONSOLE_USER)
         return;
     if (now.uid != was.uid && !now.locked) {
         /* someone logged in or switched in at the login window: that takes the
          * password - except the automatic login right after startup */
-        if (g_first_console && now.uid == g_autologin)
+        if (g_first_console && now.uid == g_autologin) {
             logf_("automatic login of uid %u: fingerprint stays off until the password is used",
                   (unsigned)now.uid);
-        else
+        } else {
             policy_password(now.uid, "login");
+            check_stored_password_later(now.uid, "login");
+        }
         g_first_console = 0;
     } else if (now.uid == was.uid && was.locked && !now.locked) {
         pthread_mutex_lock(&g_misc_lock);
         int by_finger = g_finger_unlock_uid == now.uid && time(NULL) - g_finger_unlock_at < 30;
+        long since_match = g_finger_unlock_ms ? hfp_engine_now_ms() - g_finger_unlock_ms : -1;
         g_finger_unlock_uid = (uid_t)-1;
         pthread_mutex_unlock(&g_misc_lock);
-        if (by_finger)
-            logf_("screen unlocked by fingerprint (uid %u)", (unsigned)now.uid);
-        else
+        if (by_finger) {
+            logf_("screen unlocked by fingerprint (uid %u), %.1f s after the match", (unsigned)now.uid,
+                  since_match / 1000.0);
+        } else {
             policy_password(now.uid, "screen unlock");      /* typed at the lock screen */
+            check_stored_password_later(now.uid, "screen unlock");
+        }
     }
 }
 
@@ -1958,12 +2244,15 @@ static void on_power(int waking)
         __block int pr = 0;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(q_sensor, ^{
+            g_idle_gen++;                          /* no idle timer runs into the sleep */
             g_engine.cancel = 0;
+            g_engine.poll_until_ms = 0;
             pr = hfp_engine_prepare_sleep(&g_engine, arm);
             dispatch_semaphore_signal(done);
         });
         long timed_out = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
         dispatch_release(done);
+        g_wake_armed = arm && !timed_out && pr == 0;
         logf_("sleep: reader %s and released%s", arm ? "left watching for a touch (wake by touch)"
                                                     : "set to idle", timed_out ? " (timed out)" :
                                                     pr ? " (it didn't answer)" : "");
@@ -1972,27 +2261,40 @@ static void on_power(int waking)
     /* macOS power-cycles the reader's port on wake: it comes back as a new device shortly.
      * Nothing may use it until then; reconnect as soon as it's there. */
     g_wake_at = time(NULL);
+    g_wake_ms = hfp_engine_now_ms();
+    int armed = g_wake_armed;
+    g_wake_armed = 0;
     logf_("wake: waiting for the reader to come back");
     dispatch_async(q_sensor, ^{
         struct timespec t0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         hfp_engine_end(&g_engine);                 /* the old device is gone */
         g_engine.cancel = 0;
+        g_usb_suspended = 0;                       /* a new device: not suspended by us */
         int r = HFP_E_NO_DEVICE, rep = 0, tries = 0;
         while (tries++ < 40) {                     /* up to ~10 s */
             usleep(250 * 1000);
             r = hfp_engine_repair(&g_engine, &rep);
             if (r != HFP_E_NO_DEVICE) break;
         }
+        /* After a touch woke the Mac, the reader's finger detection may not report at first (it
+         * can stay in the state the waking touch left it in). For the first seconds, look for a
+         * finger by taking pictures - which also lets the finger that woke the Mac unlock it. */
+        if (armed && r == 0) {
+            g_engine.poll_until_ms = hfp_engine_now_ms() + 15000;
+            g_engine.poll_need_lift = 0;
+        }
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);
         long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        schedule_idle_close();                     /* suspended again if nobody needs it */
         dispatch_async(q_main, ^{
             g_device_ok = r == HFP_E_NO_DEVICE ? 0 : 1;
             g_paired = r == 0;
             if (rep) logf_("wake: reader re-paired to macOS");
             if (r) logf_("wake: reader not ready after %ld ms: %s", ms, g_engine.err);
-            else logf_("wake: reader ready after %ld ms", ms);
+            else logf_("wake: reader ready after %ld ms%s", ms,
+                       armed ? " - woken by touch: looking for the finger by picture for 15 s" : "");
             g_sleeping = 0;
             notify_agents_ready();
         });
@@ -2009,12 +2311,14 @@ static void startup_repair(int attempt)
         g_paired = r == 0;
         if (r == 0) {
             logf_(rep ? "startup: reader re-paired to macOS" : "startup: reader already paired to macOS");
+            schedule_idle_close();
         } else if (attempt < 6) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), q_main, ^{
                 startup_repair(attempt + 1);
             });
         } else {
             logf_("startup: giving up on the pairing check for now: %s", g_engine.err);
+            schedule_idle_close();
         }
     });
 }
@@ -2024,11 +2328,13 @@ static void startup_repair(int attempt)
 static int usb_open(void *ctx, fp_io *io)
 {
     (void)ctx;
-    if (g_usb_suspended) {                 /* the experiment suspended it: wake it first */
+    /* suspended (by us, or found so - e.g. hfpd restarted meanwhile): resume it first */
+    int ps = hfp_usb_power_state();
+    if (g_usb_suspended || (ps >= 0 && ps < 2)) {
         int rr = hfp_usb_suspend(0);
         g_usb_suspended = 0;
         usleep(50 * 1000);
-        if (rr) logf_("USB resume (experimental) failed (%d)", rr);
+        if (rr) logf_("USB resume failed (%d) - opening the reader anyway", rr);
     }
     return fp_usb_open(io, NULL, 0);
 }
@@ -2049,6 +2355,25 @@ int main(int argc, char **argv)
     mkdir(HFP_HOME, 0755);
     if (hfp_store_init(HFP_USERS_DIR) != 0)
         logf_("cannot create %s", HFP_USERS_DIR);
+    log_rotate_check();
+
+    /* 0.14.1: every switch starts off on a new install (the pane offers them after the first
+     * finger). Before, "unlock" was on unless switched off: keep it on for anyone who had it. */
+    if (access(HFP_HOME "/defaults-v2", F_OK) != 0) {
+        uid_t users[64];
+        int nu = hfp_store_users(users, 64);
+        for (int i = 0; i < nu; i++) {
+            hfp_finger f[1];
+            char p[512];
+            if (hfp_store_list(users[i], f, 1) <= 0) continue;
+            user_settings_path(users[i], p, sizeof(p));
+            if (hfp_settings_get(p, HFP_SET_UNLOCK, NULL, 0) != 0 &&
+                hfp_settings_set(p, HFP_SET_UNLOCK, "1") == 0)
+                logf_("kept fingerprint unlock on for uid %u (it was on by default)", (unsigned)users[i]);
+        }
+        int fd = open(HFP_HOME "/defaults-v2", O_WRONLY | O_CREAT, 0600);
+        if (fd >= 0) close(fd);
+    }
 
     int64_t boot = hfp_boot_time();
     int pl = hfp_policy_load(HFP_POLICY_FILE, &g_policy, boot);

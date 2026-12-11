@@ -12,14 +12,18 @@ What it does on its own:
   re-pairs it to macOS if Windows took it back. No more `fppair --ensure`.
 - Keeps the calibration (`baseline.bin`) and each user's fingers
   (`/usr/local/hack-touchid/users/<uid>/`, root-only).
-- Releases the reader 20 seconds after the last use, and before sleep.
+- Releases the reader 5 seconds after the last use (and before sleep), and then
+  suspends its USB port - see "USB power" below.
 - Learns new parts of your finger from confident matches, like fpmatch 0.10.
 
 ## Install
 
 From the CI run, download **hackintoshfp-daemon-pkg** and open the `.pkg`
 (it's unsigned: right-click > Open, or `sudo installer -pkg <file> -target /`).
-Upgrading = install the new one; your fingers, key and calibration are kept.
+Upgrading = install the new one; your fingers, key, calibration and switches are
+kept. A fresh install starts with **every switch off**: turn on what you want in
+the Fingerprint & Password pane (it offers them after your first finger) or with
+`hfpctl set` (below).
 
 ```sh
 hfpctl status                  # is it running, is the reader there and paired
@@ -75,8 +79,11 @@ while your screen is locked - and the agent types it into Apple's own lock
 screen. macOS stays in charge, so your keychain unlocks as usual.
 
 - After 5 wrong fingers it waits for your password for that lock.
-- Changed your login password? `hfpctl password set` again (`hfpctl password
-  check` tells you if the stored one is outdated).
+- Changed your login password? The service notices the next time you type your
+  password (and `hfpctl doctor` / `hfpctl password check` tell you too). Until you
+  update the stored copy - **Update…** in the pane, or `hfpctl password set` -
+  the lock screen doesn't ask for a finger (typing the old password would only
+  fail), and a notice tells you once in a while.
 - `hfpctl password clear` removes it; the lock screen then needs your password.
 - Agent log: `~/Library/Logs/HackintoshFP-agent.log` (never contains the password).
 
@@ -103,15 +110,16 @@ Uses macOS's own **Show message when locked** text to say what the reader will
 do, following Touch ID's rules:
 
 - 🫆 Touch the fingerprint reader to unlock
-- 🫆 Your password is required to turn on fingerprint unlock (after a restart,
-  48 hours or 5 misses, and at the login window)
-- 🫆 Not recognised. Try again. (for a few seconds after a miss, with the alert
-  sound)
+- 🫆 Your password is required to turn on fingerprint unlock (when the screen
+  locks after 48 hours without the password, or after logging out)
 
-Your own message is kept and comes back when you turn this off (or uninstall).
-It's also shown while fingerprint unlock isn't set up for the user at the
-screen. Whether the text changes while the lock screen is already showing is up
-to macOS; it's always right the next time the lock screen appears.
+macOS reads the message once, as the screen locks, and never redraws it while
+it's locked - so it's set while you're working, to what will be true at the
+next lock. (That's why nothing changes after wrong fingers: the alert sound
+says so.) Your own message - or none - shows at the login window (macOS says
+there itself that the password is needed), whenever fingerprint unlock can't be
+used (switched off, no fingers, no stored password, the reader missing), and
+comes back when you turn this off or uninstall.
 
 ## Filling macOS password prompts (optional, "autofill")
 
@@ -141,9 +149,22 @@ filled this way; they have their own paths.
 hfpctl settings                              # everything at a glance
 hfpctl set unlock on|off                     # yours: lock screen
 hfpctl set autofill on|off                   # yours: macOS password prompts
-hfpctl set lock-message|sudo|admin-dialogs on|off   # whole Mac: asks an administrator's password
+hfpctl set lock-message|sudo|admin-dialogs|wake-touch on|off   # whole Mac: an administrator's password
+sudo hfpctl set usb-suspend on|off           # whole Mac: on by default (see "USB power")
 ```
-The Fingerprint & Password pane (HackintoshFPGUI) uses the same switches.
+Every switch starts **off** on a new install (USB suspend aside). The
+Fingerprint & Password pane (HackintoshFPGUI) uses the same switches.
+
+### Switching everything off for a while
+
+```sh
+sudo hfpctl pause     # sudo, admin dialogs and the lock screen back to the password only;
+                      # the service and helpers stopped and kept stopped (even across restarts)
+sudo hfpctl resume    # everything back on, with the switches that were on before
+```
+`resume` is also the one-line repair when the service or a helper was left
+switched off in launchd some other way (`hfpctl` and `hfpctl doctor` say so, and
+installing the package clears it too).
 
 ## Admin dialogs
 
@@ -171,6 +192,7 @@ adds one that isn't covered.
   login window counts (automatic login doesn't).
 - **After 48 hours** without using your password.
 - **After 5 unrecognised fingers** in a row.
+- **After logging out** (switching users with fast user switching doesn't count).
 
 Using your password turns fingerprint back on: logging in, unlocking the
 screen by typing it, sudo (the module asks for it and says why), `hfpctl
@@ -183,7 +205,7 @@ Right after installing, the service hasn't seen you log in, so the first sudo
 ## fppair / fpmatch
 
 They still work, but only while the service isn't using the reader (it lets go
-20 s after each use). Prefer `hfpctl`; `sudo hfpctl repair` re-checks the
+5 s after each use). Prefer `hfpctl`; `sudo hfpctl repair` re-checks the
 pairing on demand.
 
 ## Sleep and wake
@@ -197,16 +219,35 @@ sudo hfpctl set wake-touch on    # a touch wakes the Mac from sleep (or the pane
 ```
 With **wake by touch** on, the reader is left watching for a finger when the Mac
 sleeps, so a touch wakes it (a background "DarkWake" that macOS, or a helper
-such as wakeupscr, turns into a full wake). The touch that wakes it is lost while
-the reader restarts; the next one unlocks. Off (the default), the reader is put
-to idle before sleep and can't wake the Mac.
+such as wakeupscr, turns into a full wake). For the first 15 seconds after such
+a wake, the service looks for a finger by taking pictures rather than relying on
+the reader's finger detection (which can stay in the state the waking touch left
+it in): a finger still resting on the reader unlocks straight away, like Touch
+ID. Off (the default), the reader is put to idle before sleep and can't wake the
+Mac.
+
+If the reader ever feels nothing for a long while, even after measuring itself
+again, the service reconnects it (USB, sensor set-up, encryption) before it
+waits again - at most a second without listening, about once a minute.
 
 While the display is dark but the Mac is awake and unlocked, a touch wakes the
 display, for the first 10 minutes of darkness.
 
-`sudo hfpctl set usb-suspend on` is an experiment: the reader's USB device is
-suspended when unused (as Windows does) and resumed when needed. `hfpctl doctor`
-shows the USB power state and how long the reader was in use in the last hour.
+## USB power
+
+The reader is the only device on its USB controller (XHC1 on the MateBook). Five
+seconds after it was last used - and after startup and every wake - the service
+lets go of it and suspends its USB device; the controller then suspends with it.
+The next request (the lock screen, sudo, an admin dialog) resumes it first, in
+about 50 ms. While the screen is locked the reader is waiting for your finger,
+so it's on then.
+
+```sh
+hfpctl doctor                    # "USB suspend: on: suspended N min (N%) of the last hour"
+sudo hfpctl set usb-suspend off  # keep the reader powered (on is the default)
+```
+Only interface 1 of the reader is used. Interface 0 is left to any macOS driver
+holding it (taking it would re-enumerate the whole device).
 
 ## When something's off
 
@@ -223,16 +264,25 @@ each is deleted after 24 hours (the switch turns itself off after 24 hours too).
 
 ## Logs and uninstall
 
-- Service log: `/Library/Logs/HackintoshFP/hfpd.log`
-- Agent log: `~/Library/Logs/HackintoshFP-agent.log`
+- Service log: `/Library/Logs/HackintoshFP/hfpd.log` (kept under 2 MB: the
+  older part moves to `hfpd.log.1` … `.3`)
+- Agent log: `~/Library/Logs/HackintoshFP-agent.log` (1 MB, then `.1`, `.2`)
+
+The logs time the unlock: when the finger was read, how long matching took,
+how long after a wake, how long getting the field ready and typing took, and
+how long after typing the screen unlocked.
 
 ```sh
-sudo hfp-uninstall           # remove the service; keep fingers, settings, pairing key, calibration
-sudo hfp-uninstall --purge   # remove everything (a new install pairs and calibrates again by itself)
+sudo hfp-uninstall           # remove everything, the Fingerprint & Password pane included
 ```
-Both put sudo, admin dialogs and your lock-screen message back first, and remove
-the stored passwords. Don't delete `/usr/local/hack-touchid` by hand: the
-uninstaller is what restores macOS's admin rules from the copies kept there.
+It puts sudo, admin dialogs and your lock-screen message back first, then
+removes every trace: the service, fingers, every setting, the pairing key and
+calibration, stored passwords, the helper's certificate and Accessibility
+entry, the logs, launchd's "keep stopped" notes, and - if installed - the pane
+and its panel (System Settings closes at the end). A new install starts from
+nothing: every switch off, the reader paired and calibrated again by itself.
+Don't delete `/usr/local/hack-touchid` by hand: the uninstaller is what restores
+macOS's admin rules from the copies kept there.
 (Since 0.13.1 the sudo module lives in `/Library/Security/HackintoshFP`, so even
 deleting that folder by hand no longer breaks sudo.)
 

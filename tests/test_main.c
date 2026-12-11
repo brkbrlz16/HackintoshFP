@@ -1046,6 +1046,14 @@ static void test_policy(void)
     CHECK(hfp_policy_check(&p, 501, t0) == HFP_POL_ATTEMPTS);
     hfp_policy_password_ok(&p, 501, t0 + 20);                       /* password clears it */
     CHECK(hfp_policy_check(&p, 501, t0 + 30) == HFP_POL_OK);
+    /* logging out: the password again (0.14.1); the password clears it */
+    hfp_policy_logout(&p, 501);
+    CHECK(hfp_policy_check(&p, 501, t0 + 30) == HFP_POL_LOGOUT);
+    CHECK(!strcmp(hfp_policy_reason(HFP_POL_LOGOUT), HFP_REASON_LOGOUT));
+    hfp_policy_logout(&p, 777);                                    /* unknown user: no entry */
+    CHECK(hfp_policy_check(&p, 777, t0 + 30) == HFP_POL_RESTART);
+    hfp_policy_password_ok(&p, 501, t0 + 20);
+    CHECK(hfp_policy_check(&p, 501, t0 + 30) == HFP_POL_OK);
     /* clock jumping far back is treated as "too long" */
     CHECK(hfp_policy_check(&p, 501, t0 - 10000) == HFP_POL_48H);
 
@@ -1195,6 +1203,42 @@ static void test_engine(void)
     t0 = now_ms();
     { int vr = hfp_engine_verify(&e, c, 2, 3, 3, ev_count, fail_cb, NULL, &match, &score); if (vr != HFP_E_TIMEOUT) fprintf(stderr, "verify -> %d\n", vr); CHECK(vr == HFP_E_TIMEOUT); }
     CHECK(now_ms() - t0 < 6000);
+
+    /* 0.14.1, after a touch woke the Mac: the reader's finger detection says nothing (stuck),
+     * but a picture shows the finger resting on it - it counts, once */
+    g_em.down_on_arm = 0; g_em.down_every_arm = 0;
+    g_em.finger_resting = 1;
+    e.press_quiet_ms = 500;
+    e.poll_until_ms = hfp_engine_now_ms() + 3000;
+    e.poll_need_lift = 0;
+    t0 = now_ms();
+    { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != 0) fprintf(stderr, "poll verify -> %d\n", vr);
+      CHECK(vr == 0 && match == 1 && e.polled && e.poll_need_lift == 1); }
+    CHECK(now_ms() - t0 < 1500);
+    /* the same finger still resting: not taken again (it must be lifted first) */
+    { int vr = hfp_engine_verify(&e, c, 2, 2, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == HFP_E_TIMEOUT); }
+    /* lifted, then put down again within the window: taken */
+    g_em.finger_resting = 0;
+    e.poll_until_ms = hfp_engine_now_ms() + 3000;
+    { int vr = hfp_engine_verify(&e, c, 2, 1, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == HFP_E_TIMEOUT && e.poll_need_lift == 0); }
+    g_em.finger_resting = 1;
+    { int vr = hfp_engine_verify(&e, c, 2, 3, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == 0 && e.polled); }
+    /* after the window: back to the reader's own finger detection */
+    g_em.finger_resting = 0;
+    e.poll_until_ms = 0;
+    g_em.down_on_arm = 1; g_em.down_every_arm = 1;
+    { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == 0 && !e.polled); }
+    /* nothing felt for long: the operation counts the re-measuring (hfpd reconnects then) */
+    g_em.down_on_arm = 0; g_em.down_every_arm = 0;
+    e.quiet_recals = 0;
+    e.press_quiet_ms = 500;
+    { int vr = hfp_engine_verify(&e, c, 2, 4, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == HFP_E_TIMEOUT && e.quiet_recals >= 1); }
 
     /* the reader vanishes mid-wait (USB reset, wake): an I/O error, never "cancelled" */
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;

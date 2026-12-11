@@ -42,6 +42,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 
 #include "hfp-protocol.h"
+#include "hfp_logrotate.h"
 
 #define MAX_NO_MATCH   5      /* wrong fingers per lock before giving up (password still works) */
 #define MAX_TYPED_FAIL 2      /* typed but still locked: stop, to avoid repeated wrong-password attempts */
@@ -82,6 +83,8 @@ static pid_t af_pid;
 static AXUIElementRef af_done;    /* field already handled (matched, missed or refused): skip */
 static time_t af_backoff_until;
 static int restart_pending;   /* exit soon so launchd starts us fresh (re-reads Accessibility) */
+static long typed_ms;         /* when Return went to the lock screen (timing log) */
+static char log_path[1024];
 
 static void start_unlock (void);
 static int screen_locked_now (void);
@@ -90,6 +93,15 @@ static void wake_display (void);
 static void send_cancel (void);
 #define send_cancel_now send_cancel
 static int field_still_focused (AXUIElementRef field, pid_t pid);
+
+static long
+mono_ms (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (long) ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
 
 static void __attribute__ ((format (printf, 1, 2)))
 logf_ (const char *fmt, ...)
@@ -299,6 +311,7 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
   __block TISInputSourceRef restore = NULL;
   __block int switched = 0;
   int waited, was_asleep, unmapped = 0, aborted = 0;
+  long t_start = mono_ms (), t_typing = 0;
 
   if (!map)
     return 0;
@@ -397,6 +410,7 @@ type_password (const char *pw, int target, AXUIElementRef field, pid_t field_pid
       goto done;
     }
 
+  t_typing = mono_ms ();
   /* Clear anything already in the field (not in test mode). */
   if (target != TARGET_TEST)
     for (i = 0; i < 32; i++)
@@ -449,9 +463,13 @@ done:
     logf_ (target == TARGET_LOCK ? "screen was unlocked while typing - stopped (no Return sent)"
                                  : "the prompt lost focus while typing - stopped (no Return sent)");
   else
-    logf_ ("typed the password into %s (%ld characters, %d without a key on this layout)",
+    logf_ ("typed the password into %s (%ld characters, %d without a key on this layout; "
+           "%ld ms getting the field ready, %ld ms typing)",
            target == TARGET_LOCK ? "the lock screen" : target == TARGET_FIELD ? "the autofill prompt"
-                                 : "the test app", (long) len, unmapped);
+                                 : "the test app", (long) len, unmapped,
+           t_typing ? t_typing - t_start : 0, t_typing ? mono_ms () - t_typing : 0);
+  if (!aborted && target == TARGET_LOCK)
+    typed_ms = mono_ms ();
   return !aborted && target != TARGET_TEST;
 }
 
@@ -609,7 +627,11 @@ set_locked (int now_locked)
   transient = 0;
   no_match = 0;
   typed_fail = 0;
-  logf_ ("screen %s", locked ? "locked - waiting for a finger" : "unlocked");
+  if (!locked && typed_ms && mono_ms () - typed_ms < 30000)
+    logf_ ("screen unlocked, %.1f s after the password was typed", (mono_ms () - typed_ms) / 1000.0);
+  else
+    logf_ ("screen %s", locked ? "locked - waiting for a finger" : "unlocked");
+  typed_ms = 0;
   if (locked)
     start_unlock ();
   else if (in_flight)
@@ -912,6 +934,8 @@ tick (void)
 
   if (++n % 40 == 1)
     refresh_settings ();                /* every ~16 s: the pane may have flipped the switch */
+  if (n % 9000 == 0 && log_path[0])     /* hourly: keep the log a sensible size */
+    hfp_log_rotate (log_path, 1024 * 1024, 2, 0);
   /* Accessibility off: macOS answers that once per process, so start afresh every minute to
    * notice when it's switched on (not while a request is running) */
   if (n % 150 == 0 && !AXIsProcessTrusted () && !in_flight && !af_in_flight && !wake_in_flight)
@@ -1047,6 +1071,8 @@ main (int argc, char **argv)
       char path[1024];
 
       snprintf (path, sizeof path, "%s/Library/Logs/HackintoshFP-agent.log", home);
+      snprintf (log_path, sizeof log_path, "%s", path);
+      hfp_log_rotate (path, 1024 * 1024, 2, 0);
       if (!freopen (path, "a", stderr))
         perror ("hfp-agent: log");
     }

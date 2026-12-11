@@ -45,6 +45,7 @@ typedef struct mock_dev {
     int      finger_down;             /* internal: next 0x20 returns img_payload */
     int      lift_on_arm;             /* answer every 0x34 (arm finger-up) with a lift */
     int      gone;                    /* the device vanished: every read/write fails */
+    int      finger_resting;          /* a finger stays on: every 0x20 shows it (FDT says nothing) */
 
     /* internals */
     uint8_t  tx[4096];

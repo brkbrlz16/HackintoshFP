@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.14.0"
+#define HFP_VERSION        "0.14.1"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -183,13 +183,13 @@
 #define HFP_EV_PROMPT_CLOSE  "prompt-close"   /* "gen" */
 
 /* settings (switches in the pane) */
-#define HFP_SET_UNLOCK       "unlock"         /* per user: fingerprint on the lock screen */
+#define HFP_SET_UNLOCK       "unlock"         /* per user: fingerprint on the lock screen (default off) */
 #define HFP_SET_AUTOFILL     "autofill"       /* per user: password prompts of autofill */
 #define HFP_SET_LOCK_MESSAGE "lock-message"   /* system: the lock-screen message */
 #define HFP_SET_SUDO         "sudo"           /* system: pam_hfp in sudo_local */
 #define HFP_SET_ADMIN        "admin-dialogs"  /* system: the authorization plugin's rights */
 #define HFP_SET_WAKE         "wake-touch"     /* system: a touch wakes the Mac from sleep */
-#define HFP_SET_USB_SUSPEND  "usb-suspend"    /* system, experimental: suspend the idle reader */
+#define HFP_SET_USB_SUSPEND  "usb-suspend"    /* system (default on): suspend the reader while unused */
 
 /* errors */
 #define HFP_ERR_BAD_REQUEST       "bad-request"
@@ -217,5 +217,6 @@
 #define HFP_REASON_RESTART  "restart"    /* not since this startup */
 #define HFP_REASON_48H      "48-hours"   /* not in the last 48 hours */
 #define HFP_REASON_ATTEMPTS "attempts"   /* 5 unrecognised fingers in a row */
+#define HFP_REASON_LOGOUT   "logout"     /* logged out since the password was last used */
 
 #endif
