@@ -106,13 +106,16 @@ static void handle(mock_dev *m, const uint8_t *f)
         push_frame(m, 0x90, &ok, 1);
         break;
     }
-    case 0x20:                 /* SetMode Image: push the test image frame */
-        if (!m->finger_down && !m->finger_resting && m->base_payload_len)
+    case 0x20: {               /* SetMode Image: push the test image frame */
+        int resting = m->finger_resting;
+        if (resting && m->rest_after_pics > 0) { m->rest_after_pics--; resting = 0; }
+        if (!m->finger_down && !resting && m->base_payload_len)
             push_frame(m, 0x20, m->base_payload, m->base_payload_len);
         else if (m->img_payload_len)
             push_frame(m, 0x20, m->img_payload, m->img_payload_len);
         m->finger_down = 0;
         break;
+    }
     case 0x34:                 /* arm finger-up */
         if (m->lift_on_arm)
             mock_push_fdt(m, 0x200);

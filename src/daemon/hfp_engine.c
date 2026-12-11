@@ -229,8 +229,15 @@ int hfp_engine_begin(hfp_engine *e)
         fp_send_cmd(&e->io, FP_CMD_TLS_CONFIRM, z2, 2);
     }
 
-    if (fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) != 0) {
+    if (fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) == 0) {
+        if (fp_trace) {
+            char t[64];
+            fp_trace("session: saved calibration %s (table %s)", fp_base_path(),
+                     fp_fdt_text(e->st.down_base, 1, t, sizeof(t)));
+        }
+    } else {
         void *pair[3] = { NULL, NULL, NULL };
+        if (fp_trace) fp_trace("session: no saved calibration - measuring the empty reader");
         r = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, pair);
         if (r == -4) {
             if (e->tls) { fp_tls_free(e->tls); e->tls = NULL; }
@@ -246,8 +253,13 @@ int hfp_engine_begin(hfp_engine *e)
 static void save_base(hfp_engine *e)
 {
     if (e->st.base_proven && e->st.base_dirty &&
-        fp_base_save(&e->st, e->chipid, e->otp, e->otp_len) == 0)
+        fp_base_save(&e->st, e->chipid, e->otp, e->otp_len) == 0) {
         e->st.base_dirty = 0;
+        if (fp_trace) {
+            char t[64];
+            fp_trace("calibration saved (table %s)", fp_fdt_text(e->st.down_base, 1, t, sizeof(t)));
+        }
+    }
 }
 
 void hfp_engine_end(hfp_engine *e)
@@ -289,6 +301,29 @@ static void emit(hfp_event_fn fn, void *ctx, const char *ev, int stage, int stag
     fn(ctx, &x);
 }
 
+/* Start over: close the session and open a new one (sensor reset, settings sent again, new TLS
+ * session), then measure the empty reader from scratch - not seeded with the old table, as on
+ * the very first run. The saved calibration is replaced only once a finger proves the new one. */
+static int full_reset(hfp_engine *e)
+{
+    if (fp_trace) fp_trace("full reset: closing the session and starting over");
+    hfp_engine_end(e);
+    usleep(200 * 1000);
+    int r = hfp_engine_begin(e);
+    if (r == 0) {
+        void *p3[3] = { NULL, NULL, NULL };
+        memset(e->st.down_base, 0, sizeof(e->st.down_base));
+        memset(e->st.up_base, 0, sizeof(e->st.up_base));
+        e->st.base_valid = 0;
+        int rr = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, p3);
+        if (rr == -4 || e->cancel) r = HFP_E_CANCELLED;
+        else if (rr == -3) r = HFP_E_IO;
+        else e->st.base_dirty = 1;          /* saved once a finger proves it */
+    }
+    if (fp_trace) fp_trace("full reset: %s", r ? (e->err[0] ? e->err : "failed") : "reader ready");
+    return r;
+}
+
 /* One press -> the 8-bit image the matcher wants. HFP_E_* */
 static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev, void *ctx)
 {
@@ -298,18 +333,25 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
     long start = now_ms();
     int r = -2;
     e->polled = 0;
-    /* right after a touch woke the Mac: look by taking pictures first (see poll_until_ms) */
+    /* right after a touch woke the Mac: look by taking pictures first (see poll_until_ms), for
+     * the whole window - an empty picture only means the finger isn't there yet */
     if (e->poll_until_ms && start < e->poll_until_ms) {
-        long win = e->poll_until_ms - start;
-        if (win > total_ms) win = total_ms;
-        r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win);
+        for (;;) {
+            long now = now_ms();
+            long win = e->poll_until_ms - now, left = total_ms - (now - start);
+            if (win > left) win = left;
+            if (win <= 0 || e->cancel) { r = -2; break; }
+            r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win);
+            if (r != -5)
+                break;
+            if (e->io.sleep_ms) e->io.sleep_ms(e->io.ctx, 100);   /* empty: look again */
+        }
         if (r == 0) {
             e->polled = 1;
         } else if (r == -5 || r == -2) {
-            /* the reader is empty, or the window is over without a match: measure the empty
-             * reader again now - after a touch-wake its finger detection keeps using the old
-             * measurement and can stay silent until it's redone (it waits while a finger is
-             * still on the reader) */
+            /* the window is over: measure the empty reader again now - after a touch-wake its
+             * finger detection keeps using the old measurement and can stay silent until it's
+             * redone (it waits while a finger is still on the reader) */
             e->poll_until_ms = 0;
             if (!e->cancel) {
                 void *p3[3] = { NULL, NULL, NULL };
@@ -322,12 +364,30 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
         } else if (r == -1) {
             e->poll_until_ms = 0;
         }
-        total_ms -= (int)(now_ms() - start);
+        total_ms = (int)(total_ms - (now_ms() - start));
     }
     if (r != 0 && r != -3 && r != -4 && !e->cancel) {
-        if (total_ms < 1000) return HFP_E_TIMEOUT;
-        r = fp_capture_press(e->tls, &e->io, &e->st, img16, &size, total_ms,
-                             e->press_quiet_ms, note_cb, pair);
+        long t1 = now_ms();
+        int budget = total_ms;
+        if (budget < 1000) return HFP_E_TIMEOUT;
+        r = fp_capture_press_ex(e->tls, &e->io, &e->st, img16, &size, budget,
+                                e->press_quiet_ms, note_cb, pair, e->full_resets == 0);
+        if (r == FP_CAPTURE_STILL_QUIET) {
+            /* silent even after measuring the empty reader again: reset it completely, once -
+             * a new session from scratch, without the saved calibration */
+            e->full_resets++;
+            e->full_reset_ms = now_ms();
+            emit(ev, ctx, HFP_EV_CALIBRATING, 0, 0, 0,
+                 "still no finger detected - resetting the reader completely");
+            int rr = full_reset(e);
+            if (rr) return rr;
+            if (e->cancel) return HFP_E_CANCELLED;
+            emit(ev, ctx, HFP_EV_PLACE, 0, 0, 0, NULL);
+            budget -= (int)(now_ms() - t1);
+            if (budget < 1000) return HFP_E_TIMEOUT;
+            r = fp_capture_press(e->tls, &e->io, &e->st, img16, &size, budget,
+                                 e->press_quiet_ms, note_cb, pair);
+        }
     }
     if (r == -4 || e->cancel) return HFP_E_CANCELLED;
     if (r == -3) return HFP_E_IO;

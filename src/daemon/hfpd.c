@@ -43,6 +43,7 @@
 #include "fp_enroll.h"
 #include "fp_capture.h"
 #include "hfp_logrotate.h"
+#include "hfp_usbidle.h"
 #include <utmpx.h>
 
 /* ------------------------------------------------------------------ log */
@@ -564,35 +565,39 @@ static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, con
 
 static int usage_last_hour(void);
 static int suspended_last_hour(void);
-static volatile int g_usb_suspended;   /* hfpd suspended the reader (sensor queue) */
+static volatile int g_trace;           /* "sudo hfpctl debug on": the detailed reader log */
 
-/* USB suspend (default on): while nothing needs the reader, its USB device is suspended - and
- * with it the whole XHC1 controller, the reader being its only device. The next request opens it
- * again (usb_open resumes it first). */
+/* USB suspend (default on): macOS's own idle suspend (hfp_usbidle). hfpd holds interface 0 of
+ * the reader with a 2 s idle timeout; once the session is closed (5 s after the last use) macOS
+ * suspends the reader - and the whole XHC1 controller with it - and resumes it by itself when
+ * the next session starts. hfpd never suspends or resumes it by hand. */
 static int usb_suspend_on(void)
 {
     return hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_USB_SUSPEND, 1);
 }
 
-/* Sensor queue, with the reader closed. 1 = suspended now. */
-static int usb_suspend_now(const char *why)
+static void trace_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void trace_log(const char *fmt, ...)
 {
-    static int fails;
-    if (g_engine.open || !usb_suspend_on())
-        return 0;
-    int ps = hfp_usb_power_state();
-    if (ps < 0)
-        return 0;                              /* no reader */
-    if (ps < 2) { g_usb_suspended = 1; return 1; }
-    int sr = hfp_usb_suspend(1);
-    if (sr == 0) {
-        g_usb_suspended = 1;
-        fails = 0;
-        return 1;
-    }
-    if (fails++ < 3)
-        logf_("%s: USB suspend failed (%d) - the reader stays powered", why, sr);
-    return 0;
+    if (!g_trace)
+        return;
+    char b[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    logf_("debug: %s", b);
+}
+
+/* fp_usb: the reader refused the CDC set-up without interface 0 - lend it to the session */
+static int lend_iface0(void)
+{
+    int r = hfp_usbidle_yield();
+    static int said;
+    if (r == 0 && !said++)
+        logf_("USB: the reader wanted interface 0 for its set-up - lent to each session "
+              "(said once)");
+    return r;
 }
 
 /* Sensor queue: a few seconds after the reader was last used (or appeared: startup, wake),
@@ -607,9 +612,9 @@ static void schedule_idle_close(void)
         int was_open = g_engine.open;
         if (was_open)
             hfp_engine_idle(&g_engine);    /* not watching for a finger: it can't wake itself */
-        int susp = usb_suspend_now("idle");
+        int held = usb_suspend_on() && hfp_usbidle_take();
         if (was_open)
-            logf_("idle: reader released%s", susp ? " and suspended" : "");
+            logf_("idle: reader released%s", held ? " (macOS suspends it when idle)" : "");
     });
 }
 
@@ -815,6 +820,9 @@ static void run_op(op *o)
     long t_wait = hfp_engine_now_ms();
     unsigned frames0 = fp_capture_frames;
     g_engine.quiet_recals = 0;
+    /* one full reset at most every 10 minutes: an empty lock screen is silent too */
+    if (g_engine.full_resets && hfp_engine_now_ms() - g_engine.full_reset_ms > 10 * 60 * 1000L)
+        g_engine.full_resets = 0;
     /* sudo touch /usr/local/hack-touchid/debug-images: keep every image in the log folder */
     if (access(HFP_HOME "/debug-images", F_OK) == 0)
         snprintf(g_engine.dump_dir, sizeof(g_engine.dump_dir), "%s/images", HFP_LOG_DIR);
@@ -1595,13 +1603,11 @@ static void do_settings_set(xpc_connection_t c, xpc_object_t req)
         logf_("%s %s (by %s)", is_wake ? "wake by touch" : "USB suspend", on ? "on" : "off", name);
         if (is_susp)
             dispatch_async(q_sensor, ^{
-                if (on) {
-                    schedule_idle_close();             /* suspended once it's idle */
-                } else if (!g_engine.open) {
-                    int ps = hfp_usb_power_state();
-                    if (g_usb_suspended || (ps >= 0 && ps < 2)) hfp_usb_suspend(0);
-                    g_usb_suspended = 0;
-                }
+                hfp_usbidle_set(on);                   /* off: let go - it stays powered */
+                if (on && !g_engine.open) hfp_usbidle_busy(0);
+                char why[160];
+                int st = hfp_usbidle_state(why, sizeof(why));
+                if (on && st != 2) logf_("USB suspend: not holding the reader yet: %s", why);
             });
         reply_send(c, reply_new(req));
     } else if (is_lm) {
@@ -1752,7 +1758,8 @@ static void debug_cleanup(void)
     time_t now = time(NULL);
     if (stat(DEBUG_FLAG, &st) == 0 && now - st.st_mtime > DEBUG_MAX_S) {
         unlink(DEBUG_FLAG);
-        logf_("debug images: switched off after 24 hours");
+        g_trace = 0;
+        logf_("debug: switched off after 24 hours");
     }
     DIR *d = opendir(DEBUG_DIR);
     struct dirent *e;
@@ -1794,10 +1801,13 @@ static void do_debug(xpc_connection_t c, xpc_object_t req)
             int fd = open(DEBUG_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd < 0) { reply_error(c, req, HFP_ERR_STORAGE, "could not switch it on"); return; }
             close(fd);
-            logf_("debug images: on (for 24 hours)");
+            g_trace = 1;
+            logf_("debug: on for 24 hours - pictures kept, and a detailed reader log (lines "
+                  "starting with \"debug:\")");
         } else {
             unlink(DEBUG_FLAG);
-            logf_("debug images: off");
+            g_trace = 0;
+            logf_("debug: off");
         }
     }
     xpc_object_t r = reply_new(req);
@@ -2000,10 +2010,16 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
                   "open %d min %d s in the last hour (%d%%); USB power state now: %s", used / 60,
                   used % 60, used * 100 / 3600,
                   ps < 0 ? "unknown" : ps >= 2 ? "on" : ps == 1 ? "low power (suspended)" : "off");
-        if (usb_suspend_on())
+        char why[160];
+        int hs = hfp_usbidle_state(why, sizeof(why));
+        if (usb_suspend_on() && hs == 2)
             check_add(arr, "USB suspend", "info", NULL,
-                      "on: suspended %d min (%d%%) of the last hour - 5 s after each use", susp / 60,
-                      susp * 100 / 3600);
+                      "on: suspended %d min (%d%%) of the last hour - by macOS, about 7 s after "
+                      "each use", susp / 60, susp * 100 / 3600);
+        else if (usb_suspend_on())
+            check_add(arr, "USB suspend", ps >= 0 && !g_engine.open ? "warn" : "info", NULL,
+                      "on, but not holding the reader right now (%s) - suspended %d min (%d%%) of "
+                      "the last hour", why, susp / 60, susp * 100 / 3600);
         else
             check_add(arr, "USB suspend", "info", NULL, "off: the reader stays powered "
                       "(sudo hfpctl set usb-suspend on)");
@@ -2129,18 +2145,12 @@ static void usage_tick(void)
     if (++n % 5 == 0 && !g_engine.open) {
         int ps = hfp_usb_power_state();
         if (ps >= 0 && ps < 2) g_susp[m] = (unsigned short)(g_susp[m] + 5 > 60 ? 60 : g_susp[m] + 5);
-        /* Powered, yet nothing has used it for a while: it woke up by itself (or a suspend
-         * didn't take). Suspend it again. */
-        if (ps == 2 && !g_busy && !g_sleeping && usb_suspend_on() &&
-            time(NULL) - g_last_use > 10)
+        /* Not holding the reader although the switch is on (it came back as a new device and
+         * nothing has used it since, or taking it failed): try again, every 30 s */
+        if (n % 30 == 0 && !g_busy && !g_sleeping && usb_suspend_on() &&
+            hfp_usbidle_state(NULL, 0) == 1)
             dispatch_async(q_sensor, ^{
-                static time_t said;
-                if (g_engine.open || g_busy) return;
-                if (usb_suspend_now("re-suspend") && time(NULL) - said > 600) {
-                    said = time(NULL);
-                    logf_("the reader was powered while unused - suspended it again "
-                          "(said at most every 10 min)");
-                }
+                if (!g_engine.open && !g_busy) hfp_usbidle_busy(0);
             });
     }
 }
@@ -2293,7 +2303,6 @@ static void on_power(int waking)
         clock_gettime(CLOCK_MONOTONIC, &t0);
         hfp_engine_end(&g_engine);                 /* the old device is gone */
         g_engine.cancel = 0;
-        g_usb_suspended = 0;                       /* a new device: not suspended by us */
         int r = HFP_E_NO_DEVICE, rep = 0, tries = 0;
         while (tries++ < 40) {                     /* up to ~10 s */
             usleep(250 * 1000);
@@ -2309,6 +2318,7 @@ static void on_power(int waking)
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);
         long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        trace_log("wake: reader is device 0x%llx now", (unsigned long long)hfp_usb_device_id());
         schedule_idle_close();                     /* suspended again if nobody needs it */
         dispatch_async(q_main, ^{
             g_device_ok = r == HFP_E_NO_DEVICE ? 0 : 1;
@@ -2350,17 +2360,29 @@ static void startup_repair(int attempt)
 static int usb_open(void *ctx, fp_io *io)
 {
     (void)ctx;
-    /* suspended (by us, or found so - e.g. hfpd restarted meanwhile): resume it first */
     int ps = hfp_usb_power_state();
-    if (g_usb_suspended || (ps >= 0 && ps < 2)) {
-        int rr = hfp_usb_suspend(0);
-        g_usb_suspended = 0;
-        usleep(50 * 1000);
-        if (rr) logf_("USB resume failed (%d) - opening the reader anyway", rr);
+    long t0 = hfp_engine_now_ms();
+    hfp_usbidle_busy(1);           /* idle timeout 0: macOS resumes the reader if it's suspended */
+    int ps2 = ps;
+    if (ps >= 0 && ps < 2)
+        for (int i = 0; i < 30 && (ps2 = hfp_usb_power_state()) >= 0 && ps2 < 2; i++)
+            usleep(10 * 1000);
+    if (g_trace) {
+        char why[160];
+        int hs = hfp_usbidle_state(why, sizeof(why));
+        trace_log("opening the reader: device 0x%llx, power state %d -> %d after %ld ms, %s%s%s",
+                  (unsigned long long)hfp_usb_device_id(), ps, ps2, hfp_engine_now_ms() - t0,
+                  hs == 2 ? "idle hold on" : hs == 1 ? "idle hold off (" : "usb-suspend off",
+                  hs == 1 ? why : "", hs == 1 ? ")" : "");
     }
     return fp_usb_open(io, NULL, 0);
 }
-static void usb_close(void *ctx, fp_io *io) { (void)ctx; fp_usb_close(io); }
+static void usb_close(void *ctx, fp_io *io)
+{
+    (void)ctx;
+    fp_usb_close(io);
+    hfp_usbidle_busy(0);           /* idle timeout 2 s again (and the hold back, if lent) */
+}
 
 int main(int argc, char **argv)
 {
@@ -2412,6 +2434,24 @@ int main(int argc, char **argv)
 
     hfp_transport tr = { usb_open, usb_close, NULL };
     hfp_engine_init(&g_engine, &tr, HFP_KEY_FILE);
+    g_trace = access(DEBUG_FLAG, F_OK) == 0;
+    fp_trace = trace_log;
+    fp_usb_free_iface0 = lend_iface0;
+    {
+        /* 0.14.2 and older suspended the reader by hand: one left that way stays suspended
+         * (nothing resumes it by itself) - wake it once. From now on macOS does it. */
+        int ps = hfp_usb_power_state();
+        if (ps >= 0 && ps < 2) {
+            int rr = hfp_usb_suspend(0);
+            logf_("startup: the reader was suspended (by an older hfpd?) - %s",
+                  rr ? "waking it failed" : "woke it");
+        }
+        int on = usb_suspend_on();
+        hfp_usbidle_set(on);
+        char why[160];
+        int hs = hfp_usbidle_state(why, sizeof(why));
+        logf_("USB suspend: %s", !on ? "off" : hs == 2 ? "on (macOS idle suspend, 2 s)" : why);
+    }
 
     signal(SIGTERM, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);

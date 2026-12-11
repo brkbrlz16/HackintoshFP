@@ -30,6 +30,8 @@ struct fp_usb {
 
 static struct fp_usb g_usb;
 
+int (*fp_usb_free_iface0)(void);
+
 static int cdc_activate(libusb_device_handle *h)
 {
     uint8_t coding[7] = { 0x00, 0xC2, 0x01, 0x00, 0, 0, 8 };   /* 115200 8N1 */
@@ -204,9 +206,17 @@ int fp_usb_open(fp_io *io, char *desc, size_t desc_len)
     u->claimed1 = 1;
     find_endpoints(u);
     if (cdc_activate(u->h) != 0 && !u->claimed0) {
-        /* the set-up went to interface 0: take it after all (re-enumerates on macOS) */
-        fprintf(stderr, "[usb] CDC set-up failed without interface 0 - taking it from its driver\n");
-        u->claimed0 = claim(u->h, 0, 1) == 0;
+        /* hfpd's own idle hold has interface 0: it lets go of it for this session (no
+         * re-enumeration), and takes it back when the session ends */
+        if (fp_usb_free_iface0 && fp_usb_free_iface0() == 0) {
+            fprintf(stderr, "[usb] CDC set-up refused - hfpd lent interface 0 to this session\n");
+            u->claimed0 = claim(u->h, 0, 0) == 0;
+        }
+        if (!u->claimed0) {
+            /* the set-up went to interface 0: take it after all (re-enumerates on macOS) */
+            fprintf(stderr, "[usb] CDC set-up failed without interface 0 - taking it from its driver\n");
+            u->claimed0 = claim(u->h, 0, 1) == 0;
+        }
         cdc_activate(u->h);
     }
 

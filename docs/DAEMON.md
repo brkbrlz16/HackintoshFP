@@ -12,8 +12,8 @@ What it does on its own:
   re-pairs it to macOS if Windows took it back. No more `fppair --ensure`.
 - Keeps the calibration (`baseline.bin`) and each user's fingers
   (`/usr/local/hack-touchid/users/<uid>/`, root-only).
-- Releases the reader 5 seconds after the last use (and before sleep), and then
-  suspends its USB port - see "USB power" below.
+- Releases the reader 5 seconds after the last use (and before sleep); macOS
+  then suspends its USB port - see "USB power" below.
 - Learns new parts of your finger from confident matches, like fpmatch 0.10.
 
 ## Install
@@ -228,45 +228,70 @@ or after the 15 seconds, the empty reader is measured again, so its own finger
 detection works for the next touch. Off (the default), the reader is put to idle
 before sleep and can't wake the Mac.
 
-If the reader ever feels nothing for a long while, even after measuring itself
-again, the service reconnects it (USB, sensor set-up, encryption) before it
-waits again - at most a second without listening, about once a minute.
+If the reader feels nothing for a while, the service measures the empty reader
+again. If it then stays silent for another while, it resets the reader
+completely - at most once every 10 minutes, since a lock screen nobody touches
+is silent too: a new session (sensor reset, set-up, encryption) and the empty
+reader measured from scratch, as on the very first run. The saved calibration is
+replaced only once a finger proves the new one. If a request still times out,
+the service reconnects the reader before the next one.
+
+After a touch woke the Mac, the service looks for the finger by taking pictures
+for 15 seconds - the whole time, even while the pictures still show an empty
+reader - so the finger that woke the Mac (or one put on a moment later) unlocks
+it without lifting.
 
 While the display is dark but the Mac is awake and unlocked, a touch wakes the
 display, for the first 10 minutes of darkness.
 
 ## USB power
 
-The reader is the only device on its USB controller (XHC1 on the MateBook). Five
-seconds after it was last used - and after startup and every wake - the service
-puts the sensor to idle (so a touch or noise can't wake its USB port), lets go
-of it and suspends its USB device; the controller then suspends with it. If the
-reader is found powered while nothing has used it for 10 seconds, it's
-suspended again.
-The next request (the lock screen, sudo, an admin dialog) resumes it first, in
-about 50 ms. While the screen is locked the reader is waiting for your finger,
-so it's on then.
+The reader is the only device on its USB controller (XHC1 on the MateBook).
+Since 0.14.3 the service uses macOS's own idle suspend, the way IntelBTIdle's
+Goodix driver did it, from user space: it keeps interface 0 of the reader open
+(IOUSBHost.framework) with a 2-second idle timeout. Interface 0 carries no
+fingerprint data; everything else goes over interface 1 (libusb).
+
+- Five seconds after the reader was last used, the service closes its session
+  (the sensor set to idle first, so a touch or noise can't wake its USB port).
+  Two seconds later macOS suspends the reader, and the controller with it.
+- The next request (the lock screen, sudo, an admin dialog) opens a session; the
+  idle timeout goes to 0 while it's open, and macOS resumes the reader by
+  itself. The service never suspends or resumes it by hand any more.
+- After every wake the reader comes back as a new device (new IORegistry ID:
+  macOS powers its port off on wake); the service takes the new one when it's
+  done with its wake check, or within 30 seconds.
 
 ```sh
-hfpctl doctor                    # "USB suspend: on: suspended N min (N%) of the last hour"
-sudo hfpctl set usb-suspend off  # keep the reader powered (on is the default)
+hfpctl doctor                    # "USB suspend: on: suspended N min (N%) of the last hour - by macOS"
+sudo hfpctl set usb-suspend off  # let go of interface 0: the reader stays powered (on is the default)
 ```
-Only interface 1 of the reader is used. Interface 0 is left to any macOS driver
-holding it (taking it would re-enumerate the whole device). The reader still
-gets a new IORegistry ID after every sleep: macOS powers its port off on wake.
+If the reader ever refuses its set-up without interface 0, the service lends
+interface 0 to that session and takes it back afterwards (logged once).
+
+0.14.0-0.14.2 suspended the reader by hand (`USBDeviceSuspend`), and with that
+the reader's finger detection could stop reporting touches. At startup 0.14.3
+wakes a reader an older version left suspended.
 
 ## When something's off
 
 ```sh
 hfpctl doctor            # checks everything and says what to fix
 hfpctl calibrate         # measure the empty reader again (finger OFF, then one touch)
-sudo hfpctl debug on     # keep every captured image in /Library/Logs/HackintoshFP/images
+sudo hfpctl debug on     # 24 hours: keep every captured image in /Library/Logs/HackintoshFP/images,
+                         # and log what the reader reports ("debug:" lines in hfpd.log)
 sudo hfpctl debug off
 ```
 A bad calibration (taken while a finger was on the reader) makes every finger
 match poorly: recalibrate, and if that alone doesn't help, enroll the finger
 again. Debug images are your fingerprints: they're readable by root only, and
 each is deleted after 24 hours (the switch turns itself off after 24 hours too).
+
+The detailed reader log has, for every request: the reader's IORegistry ID and
+power state when it's opened, the saved calibration in use, every
+finger-detection event with its six readings, each picture's verdict, every
+measuring of the empty reader, and the full reset if one happens.
+`grep debug: /Library/Logs/HackintoshFP/hfpd.log` shows it.
 
 ## Logs and uninstall
 

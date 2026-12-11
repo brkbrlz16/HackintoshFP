@@ -356,8 +356,11 @@ int main(int argc, char **argv)
         printf("debug images: %s, %lld saved in %s (each is deleted after 24 hours)\n",
                xpc_dictionary_get_bool(r, HFP_KEY_DEBUG) ? "on" : "off",
                (long long)xpc_dictionary_get_int64(r, HFP_KEY_IMAGES), xpc_dictionary_get_string(r, HFP_KEY_PATH));
+        printf("detailed reader log: %s%s\n", xpc_dictionary_get_bool(r, HFP_KEY_DEBUG) ? "on" : "off",
+               xpc_dictionary_get_bool(r, HFP_KEY_DEBUG) ?
+               " (lines starting with \"debug:\" in /Library/Logs/HackintoshFP/hfpd.log)" : "");
         if (xpc_dictionary_get_bool(r, HFP_KEY_DEBUG))
-            printf("They are your fingerprints: share them only to debug, and delete them after.\n");
+            printf("The images are your fingerprints: share them only to debug, and delete them after.\n");
     } else if (!strcmp(cmd, "doctor")) {
         xpc_object_t arr = xpc_dictionary_get_value(r, HFP_KEY_CHECKS);
         size_t n = arr ? xpc_array_get_count(arr) : 0;

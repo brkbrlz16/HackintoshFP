@@ -38,8 +38,13 @@ int     hfp_lw_text_set(const char *text);
  * 2 on, 1 low power, 0 off/suspended), or -1 when it can't be read. */
 int     hfp_usb_power_state(void);
 
-/* Experimental (the "usb-suspend" switch): suspend / resume the reader's USB device while it
- * isn't in use. 0 ok; < 0 an IOKit error (logged by the caller). */
+/* The reader's IORegistry ID (diagnostics: it changes when the device is re-enumerated, e.g.
+ * on every wake), or 0. */
+uint64_t hfp_usb_device_id(void);
+
+/* Suspend / resume the reader's USB device by hand. Since 0.14.3 only used once at startup, to
+ * wake a reader an older hfpd left suspended (macOS's idle suspend does the rest: hfp_usbidle).
+ * 0 ok; < 0 an IOKit error. */
 int     hfp_usb_suspend(int suspend);
 
 /* Seconds since the epoch at which this boot started (kern.boottime). */

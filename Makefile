@@ -29,7 +29,7 @@ MATCH_OBJ := $(MATCH_C:src/%.c=$(BUILD)/%.o)
 
 # hfpd: the daemon (macOS: XPC, IOKit, PAM checkpw) + SIGFM
 DAEMON_C := src/fp_proto.c src/fp_wb.c src/fp_dpapi.c src/fp_probe.c src/fp_pair.c src/fp_tls.c src/fp_img.c src/fp_capture.c src/fp_base.c src/fp_tmpl.c src/fp_enroll.c src/fp_usb.c src/daemon/hfp_store.c src/daemon/hfp_policy.c src/daemon/hfp_engine.c src/daemon/hfp_settings.c src/daemon/hfpd_sys.c src/daemon/hfpd_secret.c src/daemon/hfpd_peer.c src/daemon/hfpd_prompt.c src/daemon/hfpd.c
-DAEMON_OBJ := $(DAEMON_C:src/%.c=$(BUILD)/%.o)
+DAEMON_OBJ := $(DAEMON_C:src/%.c=$(BUILD)/%.o) $(BUILD)/daemon/hfp_usbidle.o
 
 HEADERS := $(wildcard src/*.h src/sigfm/*.h src/daemon/*.h tests/*.h)
 UNAME := $(shell uname -s)
@@ -105,6 +105,11 @@ $(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Isrc/daemon $(USB_CFLAGS) $(CRYPTO_CFLAGS) -c $< -o $@
 
+# hfpd's one Objective-C file: macOS's idle suspend for the reader (IOUSBHost.framework)
+$(BUILD)/daemon/hfp_usbidle.o: src/daemon/hfp_usbidle.m src/daemon/hfp_usbidle.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fobjc-arc -Isrc/daemon -c $< -o $@
+
 # Compile SIGFM C++ source
 $(BUILD)/sigfm.o: src/sigfm/sigfm.cpp $(HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(OPENCV_CFLAGS) -c $< -o $@
@@ -121,7 +126,7 @@ $(BUILD)/fpmatch: $(MATCH_OBJ) $(BUILD)/sigfm.o
 daemon: $(BUILD)/hfpd $(BUILD)/hfpctl $(BUILD)/pam_hfp.so $(BUILD)/hfp-pamcheck $(BUILD)/hfp-agent $(BUILD)/HackintoshFP.so $(BUILD)/hfp-authcheck $(BUILD)/hfp-lwtest
 
 $(BUILD)/hfpd: $(DAEMON_OBJ) $(BUILD)/sigfm.o
-	$(CXX) -o $@ $(DAEMON_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS) -lpam
+	$(CXX) -o $@ $(DAEMON_OBJ) $(BUILD)/sigfm.o $(MATCH_LIBS) -lpam -framework IOUSBHost -framework Foundation
 	$(SIGN) $@
 
 $(BUILD)/hfpctl: src/ctl/hfpctl.c $(HEADERS) | $(BUILD)

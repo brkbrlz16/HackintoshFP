@@ -12,4 +12,8 @@ int  fp_usb_open(fp_io *io, char *desc, size_t desc_len);
 void fp_usb_close(fp_io *io);
 int  fp_usb_reset(void *ctx);   /* port reset + CDC re-activation */
 
+/* Set by hfpd (NULL elsewhere): when the reader refuses the CDC set-up without interface 0,
+ * asks hfpd to let go of its idle hold on interface 0 for this session. 0 = it's free now. */
+extern int (*fp_usb_free_iface0)(void);
+
 #endif

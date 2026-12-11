@@ -4,6 +4,7 @@
  * Ported from Rockytkg/goodix-linux-27c6-5125 (goodix_capture.c, goodix_otp.c,
  * goodix_init.c), GPL-2.0-or-later.
  */
+#include <stdio.h>
 #include <string.h>
 #include "fp_capture.h"
 #include "fp_img.h"
@@ -12,6 +13,21 @@
 /* Real elapsed time. Loops count down on timeouts AND stop at a wall-clock
  * cap, so a sensor that keeps sending events (e.g. a finger resting on it)
  * can never keep a loop alive forever. */
+void (*fp_trace)(const char *fmt, ...);
+#define TRACE(...) do { if (fp_trace) fp_trace(__VA_ARGS__); } while (0)
+
+/* table = 0: a reading from an event (value << 1); 1: a table hfpd sends (value << 8 | 0x80) */
+const char *fp_fdt_text(const uint8_t raw[12], int table, char *buf, int cap)
+{
+    int n = 0;
+    buf[0] = 0;
+    for (int i = 0; i < 12 && n < cap; i += 2) {
+        unsigned w = (unsigned)(raw[i] | (raw[i + 1] << 8));
+        n += snprintf(buf + n, (size_t)(cap - n), "%s%u", i ? " " : "", table ? w >> 8 : w >> 1);
+    }
+    return buf;
+}
+
 static long mono_ms(void)
 {
     struct timespec ts;
@@ -434,8 +450,10 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
         memcpy(&req[2], st->down_base, 12);
         a.len = 0;
         disturbed = 0;
-        if (fp_send_cmd(io, 0x36, req, sizeof(req)) < 0)
+        if (fp_send_cmd(io, 0x36, req, sizeof(req)) < 0) {
+            TRACE("empty-reader sample: the command didn't go out");
             continue;
+        }
         int deadline = 1500;
         long hard_end = mono_ms() + deadline;
         while (deadline > 0 && mono_ms() < hard_end) {
@@ -446,8 +464,15 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
             if (r <= 0) { deadline -= 200; continue; }
             int irq = fdt_irq_status(pl, plen);
             if (irq < 0) continue;
+            if (fp_trace && plen >= 3 + 16) {
+                char t1[64], t2[64];
+                TRACE("empty-reader sample: event 0x%x, readings %s (sent table %s)", irq,
+                      fp_fdt_text(&pl[3 + 4], 0, t1, sizeof(t1)),
+                      fp_fdt_text(st->down_base, 1, t2, sizeof(t2)));
+            }
             if (irq == 0x100 && plen >= 3 + 17) {
                 if (fdt_learn_down(st, &pl[3 + 4]) == 0) { st->base_valid = 1; return 0; }
+                TRACE("empty-reader sample: readings out of range - not used");
                 break;
             }
             if (irq == 2 || irq == 0x200) {
@@ -456,6 +481,7 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
             }
         }
     }
+    TRACE("empty-reader sample: %s", disturbed ? "a finger was on the reader" : "no answer");
     return disturbed ? -2 : -1;
 }
 
@@ -465,14 +491,21 @@ int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st)
     int r = fp_capture_image_direct(tls, io, st->img_base, &sz, 4000);
     if (r == -4)
         return -4;
-    if (r != 0 || sz != FP_IMG16_BYTES)
+    if (r != 0 || sz != FP_IMG16_BYTES) {
+        TRACE("empty-reader picture: failed (%d, %u bytes)", r, sz);
         return -1;
+    }
     st->img_base_valid = 1;
     return 0;
 }
 
 static void arm_fdt_down(fp_io *io, fp_sensor_state *st)
 {
+    if (fp_trace) {
+        char t[64];
+        TRACE("watching for a finger: table %s%s", fp_fdt_text(st->down_base, 1, t, sizeof(t)),
+              st->base_valid ? "" : " (not measured)");
+    }
     if (st->base_valid) {
         uint8_t fdt[16] = { 0 };
         fdt[0] = 8; fdt[1] = 1;
@@ -516,11 +549,22 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         /* waiting for a finger: one read a second (cancel still answered within a second) */
         int slice = img_req ? 200 : 1000;
         int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), slice);
-        if (r < 0) return r == -4 ? -4 : -3;
+        if (r < 0) {
+            TRACE("waiting for a finger: %s", r == -4 ? "cancelled" : "I/O error");
+            return r == -4 ? -4 : -3;
+        }
         if (r == 0) { deadline -= slice; continue; }
 
         int irq = fdt_irq_status(pl, plen);
         if (irq >= 0) {
+            if (fp_trace) {
+                char t[64] = "-";
+                if (plen >= 3 + 16) fp_fdt_text(&pl[3 + 4], 0, t, sizeof(t));
+                TRACE("reader event 0x%x (%s), touch flags 0x%x, readings %s", irq,
+                      irq == 2 ? "finger down" : irq == 0x200 ? "finger up" :
+                      irq == 0x100 ? "sample" : "other",
+                      plen >= 3 + 4 ? (unsigned)(pl[3 + 2] | (pl[3 + 3] << 8)) : 0u, t);
+            }
             if (plen >= 3 + 16) {
                 uint16_t tf = (uint16_t)(pl[3 + 2] | (pl[3 + 3] << 8));
                 if (irq == 2)      fdt_learn_up(st, &pl[3 + 4], tf);
@@ -536,6 +580,8 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         }
         if (fp_parse_image_payload(pl, plen, img16, FP_IMG16_BYTES, size) == 0) {
             int v = fp_fdt_check_finger(st, img16);
+            TRACE("picture after finger-down: %s", v == 1 ? "a finger" : v == 2 ? "empty" :
+                  v == 3 ? "brighter than the empty reader" : v == 0 ? "drift" : "can't judge");
             if (v == 1 || v == -1) {
                 uint8_t fup[14];                  /* arm finger-up for next time */
                 fup[0] = 10; fup[1] = 1;
@@ -553,6 +599,8 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             arm_fdt_down(io, st);              /* void/bad/drift: re-arm */
         }
     }
+    TRACE("waiting for a finger: nothing for %d ms%s", tmo_ms > 0 ? tmo_ms : 15000,
+          img_req ? " (a picture was asked for and never came)" : "");
     return -2;
 }
 
@@ -578,13 +626,19 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         if (note) note(ctx, FP_NOTE_FINGER_ON);
         pause_ms(io, 1500);
     }
-    if (r != 0)
+    if (r != 0) {
+        TRACE("measuring the empty reader: failed (%d)", r);
         return r;
+    }
     r = fp_fdt_capture_base_image(tls, io, st);
     if (r != 0)
         return r == -4 ? -4 : -1;
     st->base_proven = 0;          /* trusted once a finger registers against it */
     st->base_dirty = 0;
+    if (fp_trace) {
+        char t[64];
+        TRACE("measured the empty reader: table %s", fp_fdt_text(st->down_base, 1, t, sizeof(t)));
+    }
     return 0;
 }
 
@@ -592,7 +646,15 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                      uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
                      fp_note_fn note, void *ctx)
 {
+    return fp_capture_press_ex(tls, io, st, img16, size, total_ms, quiet_ms, note, ctx, 0);
+}
+
+int fp_capture_press_ex(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                        uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
+                        fp_note_fn note, void *ctx, int stop_if_still_quiet)
+{
     long end = mono_ms() + (total_ms > 0 ? total_ms : 30000);
+    int just_measured = 0;
     if (quiet_ms <= 0)
         quiet_ms = 7000;
     for (;;) {
@@ -605,6 +667,9 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             return r;
         if (end - mono_ms() < 3000)
             return -2;                /* no time left to recalibrate and wait */
+        if (stop_if_still_quiet && just_measured && r == -2 && slice == quiet_ms)
+            return FP_CAPTURE_STILL_QUIET;   /* silent even after measuring again */
+        just_measured = 1;
         if (note) note(ctx, r == FP_CAPTURE_REJECTED ? FP_NOTE_REJECTS : FP_NOTE_NO_FINGER);
         int c = fp_fdt_recalibrate(tls, io, st, note, ctx);
         if (c == -3 || c == -4)
@@ -635,6 +700,8 @@ int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         if (r == -3) return -3;
         if (r == 0 && sz == FP_IMG16_BYTES) {
             int v = fp_fdt_check_finger(st, img16);
+            TRACE("touch-wake picture: %s", v == 1 ? "a finger" : v == 2 ? "empty" :
+                  v == 3 ? "brighter than the empty reader" : v == 0 ? "drift" : "can't judge");
             if (v == 2)
                 return -5;             /* the reader is empty */
             *size = sz;

@@ -46,6 +46,7 @@ typedef struct mock_dev {
     int      lift_on_arm;             /* answer every 0x34 (arm finger-up) with a lift */
     int      gone;                    /* the device vanished: every read/write fails */
     int      finger_resting;          /* a finger stays on: every 0x20 shows it (FDT says nothing) */
+    int      rest_after_pics;         /* ...but only after this many empty pictures */
 
     /* internals */
     uint8_t  tx[4096];

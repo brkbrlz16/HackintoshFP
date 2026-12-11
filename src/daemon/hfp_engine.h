@@ -76,6 +76,10 @@ typedef struct hfp_engine {
     long       finger_ms;      /* CLOCK_MONOTONIC ms the last press was read (timing log) */
     int        polled;         /* the last press was found by a picture */
     int        recal_after_wake; /* the touch-wake window ended by measuring the reader again */
+    int        full_resets;    /* reset completely (silent even after measuring the empty reader
+                                * again); no more while nonzero - hfpd clears it at most every
+                                * 10 minutes, as nobody touching looks the same as a stuck reader */
+    long       full_reset_ms;  /* CLOCK_MONOTONIC ms of the last full reset */
 } hfp_engine;
 
 typedef struct hfp_cand {

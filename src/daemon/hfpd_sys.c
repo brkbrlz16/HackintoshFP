@@ -220,6 +220,18 @@ int hfp_usb_power_state(void)
     return state;
 }
 
+uint64_t hfp_usb_device_id(void)
+{
+    io_service_t dev = find_reader();
+    uint64_t id = 0;
+    if (!dev)
+        return 0;
+    if (IORegistryEntryGetRegistryEntryID(dev, &id) != KERN_SUCCESS)
+        id = 0;
+    IOObjectRelease(dev);
+    return id;
+}
+
 int hfp_usb_suspend(int suspend)
 {
     io_service_t dev = find_reader();

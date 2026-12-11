@@ -73,6 +73,21 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                      uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
                      fp_note_fn note, void *ctx);
 
+/* The same, but with stop_if_still_quiet set it gives up with FP_CAPTURE_STILL_QUIET when the
+ * reader stays silent for another quiet_ms right after measuring the empty reader again - so
+ * the caller can reset the reader completely (hfpd does that once per operation). */
+#define FP_CAPTURE_STILL_QUIET (-6)
+int fp_capture_press_ex(fp_tls *tls, fp_io *io, fp_sensor_state *st,
+                        uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
+                        fp_note_fn note, void *ctx, int stop_if_still_quiet);
+
+/* Diagnostics (hfpd: "sudo hfpctl debug on"): when set, called with what the reader reports -
+ * every finger-detection event with its readings, every picture's verdict, each measuring of
+ * the empty reader. NULL (the default): nothing is formatted. */
+extern void (*fp_trace)(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* The six finger-detection readings of a 12-byte table, as text ("a b c d e f"). */
+const char *fp_fdt_text(const uint8_t raw[12], int table, char *buf, int cap);
+
 /* After fp_capture_image_fdt succeeds it arms finger-up detection; this waits
  * for the reader's finger-up event (IrqStatus 0x200). 0 = lifted, -2 = timed
  * out (finger still down or event missed), <0 other errors. */

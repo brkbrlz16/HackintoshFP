@@ -1087,6 +1087,8 @@ static void ev_count(void *ctx, const hfp_event *e)
     if (!strcmp(e->ev, HFP_EV_PROGRESS)) n_progress++;
     if (!strcmp(e->ev, HFP_EV_RETRY)) n_retry++;
 }
+static int n_trace;
+static void trace_count(const char *fmt, ...) { (void)fmt; n_trace++; }
 static int fail_cb(void *ctx) { (void)ctx; n_fail_calls++; return stop_after && n_fail_calls >= stop_after; }
 
 static void engine_mock_reset(void)
@@ -1218,15 +1220,26 @@ static void test_engine(void)
     /* still resting, window still open: it matches again (no lifting needed) */
     { int vr = hfp_engine_verify(&e, c, 2, 3, 1, ev_count, fail_cb, NULL, &match, &score);
       CHECK(vr == 0 && e.polled); }
-    /* the reader is empty: the window ends at once, the empty reader is measured again, and
-     * the reader's own finger detection takes over */
+    /* 0.14.3: the finger arrives a moment after the wake (the first pictures are empty): the
+     * window keeps looking and finds it by picture */
+    g_em.finger_resting = 1;
+    g_em.rest_after_pics = 4;
+    e.poll_until_ms = hfp_engine_now_ms() + 3000;
+    { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != 0) fprintf(stderr, "late finger poll verify -> %d\n", vr);
+      CHECK(vr == 0 && match == 1 && e.polled && g_em.rest_after_pics == 0); }
+    /* the reader stays empty: the window runs its full length (no early end on an empty
+     * picture), then the empty reader is measured again and finger detection takes over */
     g_em.finger_resting = 0;
+    g_em.rest_after_pics = 0;
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;
     e.poll_until_ms = hfp_engine_now_ms() + 3000;
     e.recal_after_wake = 0;
+    t0 = now_ms();
     { int vr = hfp_engine_verify(&e, c, 2, 8, 1, ev_count, fail_cb, NULL, &match, &score);
       if (vr != 0) fprintf(stderr, "after-window verify -> %d\n", vr);
       CHECK(vr == 0 && !e.polled && e.poll_until_ms == 0 && e.recal_after_wake == 1); }
+    CHECK(now_ms() - t0 >= 2800);
     /* after the window: the reader's own finger detection */
     e.poll_until_ms = 0;
     { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
@@ -1237,6 +1250,29 @@ static void test_engine(void)
     e.press_quiet_ms = 500;
     { int vr = hfp_engine_verify(&e, c, 2, 4, 1, ev_count, fail_cb, NULL, &match, &score);
       CHECK(vr == HFP_E_TIMEOUT && e.quiet_recals >= 1); }
+    /* 0.14.3: silent even after measuring the empty reader again -> one complete reset (new
+     * session, the empty reader measured from scratch); no second one while full_resets is set
+     * (hfpd clears it at most every 10 minutes). The finger is felt only after the reset: it works within the same operation */
+    g_em.arms = 0;
+    g_em.down_on_arm = 3; g_em.down_every_arm = 1;   /* 1st arm, 2nd after measuring, 3rd after reset */
+    e.quiet_recals = 0; e.full_resets = 0;
+    { int vr = hfp_engine_verify(&e, c, 2, 8, 1, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != 0) fprintf(stderr, "after-reset verify -> %d (arms %d)\n", vr, g_em.arms);
+      CHECK(vr == 0 && match == 1 && e.full_resets == 1 && e.quiet_recals >= 1); }
+    CHECK(access(basep, F_OK) == 0);           /* the new calibration, proven, saved */
+    /* still marked: the next silent wait only re-measures, no second reset */
+    g_em.arms = 0;
+    g_em.down_on_arm = 3; g_em.down_every_arm = 1;
+    e.quiet_recals = 0;
+    { int vr = hfp_engine_verify(&e, c, 2, 8, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == 0 && e.full_resets == 1 && e.quiet_recals >= 2); }
+    /* the trace hook sees what the reader reports */
+    fp_trace = trace_count;
+    n_trace = 0;
+    { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == 0); }
+    fp_trace = NULL;
+    CHECK(n_trace >= 2);
 
     /* the reader vanishes mid-wait (USB reset, wake): an I/O error, never "cancelled" */
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;
