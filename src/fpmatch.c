@@ -78,6 +78,9 @@ static void note_cb(void *ctx, int n)
     case FP_NOTE_READY:
         printf("    ready - place your finger...\n");
         break;
+    case FP_NOTE_BAD_TABLE:
+        printf("    (the calibration was taken with a finger on - recalibrating...)\n");
+        break;
     }
     fflush(stdout);
 }

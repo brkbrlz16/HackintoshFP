@@ -236,6 +236,22 @@ reader measured from scratch, as on the very first run. The saved calibration is
 replaced only once a finger proves the new one. If a request still times out,
 the service reconnects the reader before the next one.
 
+The empty reader's measurement is checked against the reader's known empty
+levels (from the last calibration a finger proved): one taken with a finger on
+the reader reads far below them, and is refused - the service waits for the lift
+and measures again. If a table taken with a finger on slipped through anyway
+(the reader then reads far above it, or touch-wake pictures keep coming back
+"brighter than the empty reader"), it's measured again at once. The reader's
+chip ID and factory data, which the saved calibration is filed under, are read
+with retries; if a read still fails (it can right after a wake), the values from
+earlier in the same run stand in, and nothing is saved without them.
+
+If the reader stops sending pictures - it still feels touches and answers, but
+every picture request goes unanswered (seen after a shutdown; booting Windows
+cured it, as it re-pairs the reader) - the service asks once more, then writes a
+fresh pairing key, as after every Windows boot, and carries on with the same
+request. At most once an hour; the log says `reader: ...` when it happens.
+
 After a touch woke the Mac, the service looks for the finger by taking pictures
 for 15 seconds - the whole time, even while the pictures still show an empty
 reader - so the finger that woke the Mac (or one put on a moment later) unlocks
@@ -288,9 +304,12 @@ again. Debug images are your fingerprints: they're readable by root only, and
 each is deleted after 24 hours (the switch turns itself off after 24 hours too).
 
 The detailed reader log has, for every request: the reader's IORegistry ID and
-power state when it's opened, the saved calibration in use, every
+power state when it's opened, its chip ID and factory data (read now, or the
+values from earlier), the saved calibration in use, every
 finger-detection event with its six readings, each picture's verdict, every
-measuring of the empty reader, and the full reset if one happens.
+measuring of the empty reader, the full reset if one happens, and - when a
+picture doesn't come - what the reader sent instead (encrypted frames, how many
+decrypted, plain commands).
 `grep debug: /Library/Logs/HackintoshFP/hfpd.log` shows it.
 
 ## Logs and uninstall

@@ -38,6 +38,9 @@ int fp_base_save(const fp_sensor_state *st, uint16_t chipid,
                  const uint8_t *otp, uint16_t otp_len);
 int fp_base_load(fp_sensor_state *st, uint16_t chipid,
                  const uint8_t *otp, uint16_t otp_len);
+/* Only the finger-detection table of the saved file (no check that it's this reader's): the
+ * reader's empty levels, to tell an "empty" measurement taken with a finger on. 0 ok. */
+int fp_base_peek_table(uint8_t table[12]);
 int fp_base_forget(void);
 
 #endif

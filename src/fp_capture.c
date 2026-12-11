@@ -218,6 +218,65 @@ struct acc { uint8_t buf[3 + 0x6C00]; size_t len; };
 
 unsigned fp_capture_frames;      /* every frame the reader sent (diagnostics) */
 
+/* What the reader sent while a picture was awaited (diagnostics, see pic_report) */
+static struct {
+    int frames, tls_frames, tls_rejected, tls_errors, other;
+    long tls_bytes;
+    uint8_t cmds[8];
+    int ncmds;
+} g_ps;
+
+static void pic_reset(void) { memset(&g_ps, 0, sizeof(g_ps)); }
+
+static void pic_report(const char *what)
+{
+    if (!fp_trace)
+        return;
+    char c[64] = "";
+    int n = 0;
+    for (int i = 0; i < g_ps.ncmds && n < (int)sizeof(c) - 6; i++)
+        n += snprintf(c + n, sizeof(c) - (size_t)n, "%s0x%02x", i ? " " : "", g_ps.cmds[i]);
+    fp_trace("%s - meanwhile the reader sent %d frames: %d encrypted (%ld bytes decrypted, %d "
+             "refused by decryption, %d channel errors), %d plain%s%s%s", what, g_ps.frames,
+             g_ps.tls_frames, g_ps.tls_bytes, g_ps.tls_rejected, g_ps.tls_errors, g_ps.other,
+             n ? " (commands " : "", c, n ? ")" : "");
+}
+
+/* The reader's empty levels known to be right (table form), from a proven calibration: an
+ * "empty" measurement far below them had a finger on the reader. */
+static uint8_t g_ref[12];
+static int g_ref_valid;
+
+void fp_fdt_set_reference(const uint8_t table[12])
+{
+    if (table) memcpy(g_ref, table, 12);
+    g_ref_valid = table != NULL;
+}
+
+static int tbl_val(const uint8_t t[12], int i) { return t[2 * i + 1]; }
+static int raw_val(const uint8_t r[12], int i) { return ((r[2 * i] | (r[2 * i + 1] << 8)) >> 1) & 0xFF; }
+
+static int far_below_reference(const uint8_t raw[12])
+{
+    if (!g_ref_valid)
+        return 0;
+    int low = 0;
+    for (int i = 0; i < 6; i++)
+        low += raw_val(raw, i) * 100 < tbl_val(g_ref, i) * 85;
+    return low >= 3;
+}
+
+/* readings far above the table in use: that table was measured with a finger on the reader */
+static int far_above_table(const fp_sensor_state *st, const uint8_t raw[12])
+{
+    if (!st->base_valid)
+        return 0;
+    int high = 0;
+    for (int i = 0; i < 6; i++)
+        high += raw_val(raw, i) * 100 > tbl_val(st->down_base, i) * 125;
+    return high >= 4;
+}
+
 static int acc_take(struct acc *a, uint8_t *out, uint16_t *outlen, uint16_t cap)
 {
     if (a->len < 3)
@@ -251,22 +310,34 @@ static int next_payload(fp_tls *tls, fp_io *io, struct acc *a,
         if (r == FP_IO_ERROR) return FP_IO_ERROR;    /* -> -3 for the callers, never -4 */
         if (r < 0) { deadline -= slice; continue; }
         fp_capture_frames++;
+        g_ps.frames++;
         if (flen < 5)
             continue;
         if (tls && frame[0] == 0xB0) {
             uint16_t rl = (uint16_t)(frame[1] | (frame[2] << 8));
+            g_ps.tls_frames++;
             if ((4 + rl) <= flen && fp_tls_feed(tls, frame + 4, rl) == 0) {
                 for (;;) {
                     uint8_t tmp[2048];
                     int n = fp_tls_recv(tls, tmp, sizeof(tmp));
+                    if (n < 0) g_ps.tls_errors++;
                     if (n <= 0)
                         break;
+                    g_ps.tls_bytes += n;
                     if (a->len + (size_t)n > sizeof(a->buf)) { a->len = 0; break; }
                     memcpy(a->buf + a->len, tmp, (size_t)n);
                     a->len += (size_t)n;
                 }
+            } else {
+                g_ps.tls_rejected++;
             }
             continue;
+        }
+        g_ps.other++;
+        {
+            int known = 0;
+            for (int i = 0; i < g_ps.ncmds; i++) known |= g_ps.cmds[i] == frame[0];
+            if (!known && g_ps.ncmds < 8) g_ps.cmds[g_ps.ncmds++] = frame[0];
         }
         if (flen - 4 > cap)
             continue;
@@ -287,8 +358,11 @@ int fp_capture_image_direct(fp_tls *tls, fp_io *io, uint8_t *img16,
     long hard_end = mono_ms() + deadline;
 
     a.len = 0;
-    if (fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2) < 0)
+    pic_reset();
+    if (fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2) < 0) {
+        TRACE("picture: the request didn't go out");
         return -1;
+    }
     while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
         int r = next_payload(tls, io, &a, pl, &plen, sizeof(pl), 200);
@@ -298,6 +372,7 @@ int fp_capture_image_direct(fp_tls *tls, fp_io *io, uint8_t *img16,
         if (fp_parse_image_payload(pl, plen, img16, FP_IMG16_BYTES, size) == 0)
             return 0;
     }
+    pic_report("picture: none came");
     return -2;
 }
 
@@ -471,6 +546,12 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
                       fp_fdt_text(st->down_base, 1, t2, sizeof(t2)));
             }
             if (irq == 0x100 && plen >= 3 + 17) {
+                if (far_below_reference(&pl[3 + 4])) {
+                    char t[64];
+                    TRACE("empty-reader sample: far below the reader's known empty levels (%s) - "
+                          "a finger is on it", fp_fdt_text(g_ref, 1, t, sizeof(t)));
+                    return -2;
+                }
                 if (fdt_learn_down(st, &pl[3 + 4]) == 0) { st->base_valid = 1; return 0; }
                 TRACE("empty-reader sample: readings out of range - not used");
                 break;
@@ -493,7 +574,7 @@ int fp_fdt_capture_base_image(fp_tls *tls, fp_io *io, fp_sensor_state *st)
         return -4;
     if (r != 0 || sz != FP_IMG16_BYTES) {
         TRACE("empty-reader picture: failed (%d, %u bytes)", r, sz);
-        return -1;
+        return r == -3 ? -3 : r == -2 ? FP_CAPTURE_NO_PICTURE : -1;
     }
     st->img_base_valid = 1;
     return 0;
@@ -543,9 +624,25 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     }
     ap->len = 0;
     arm_fdt_down(io, st);
-    int img_req = 0;
+    int img_req = 0, re_asked = 0;
+    long t_req = 0, spent = 0;       /* spent: read time waited since the request */
     while (deadline > 0 && mono_ms() < hard_end) {
         uint16_t plen = sizeof(pl);
+        if (img_req) {
+            /* a finger was felt and the picture was asked for: it comes within ~100 ms */
+            long waited = mono_ms() - t_req;
+            if (waited < spent) waited = spent;
+            if (waited > 1000 && !re_asked) {
+                static const uint8_t im[2] = { 1, 0 };
+                re_asked = 1;
+                pic_report("picture after finger-down: none after 1 s - asking again");
+                int sr = fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2);
+                if (sr < 0) TRACE("picture: the request didn't go out");
+            } else if (waited > 2500) {
+                pic_report("picture after finger-down: none after 2.5 s - the reader sends no pictures");
+                return FP_CAPTURE_NO_PICTURE;
+            }
+        }
         /* waiting for a finger: one read a second (cancel still answered within a second) */
         int slice = img_req ? 200 : 1000;
         int r = next_payload(tls, io, ap, pl, &plen, sizeof(pl), slice);
@@ -553,7 +650,7 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             TRACE("waiting for a finger: %s", r == -4 ? "cancelled" : "I/O error");
             return r == -4 ? -4 : -3;
         }
-        if (r == 0) { deadline -= slice; continue; }
+        if (r == 0) { deadline -= slice; if (img_req) spent += slice; continue; }
 
         int irq = fdt_irq_status(pl, plen);
         if (irq >= 0) {
@@ -574,7 +671,18 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             if (irq == 2 && !img_req) {       /* finger down: ask for the image */
                 uint8_t im[2] = { 1, 0 };
                 img_req = 1;
-                fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2);
+                t_req = mono_ms();
+                spent = 0;
+                if (deadline < 2700) deadline = 2700;     /* time to see whether it comes */
+                if (hard_end < t_req + 2700) hard_end = t_req + 2700;
+                pic_reset();
+                if (fp_send_cmd(io, FP_CMD_SETMODE_IMAGE, im, 2) < 0)
+                    TRACE("picture: the request didn't go out");
+            } else if (irq != 2 && irq != 0x200 && irq != 0x100 && plen >= 3 + 16 &&
+                       far_above_table(st, &pl[3 + 4])) {
+                TRACE("the reader reads far above the table in use - that table was measured "
+                      "with a finger on the reader");
+                return FP_CAPTURE_BAD_TABLE;
             }
             continue;
         }
@@ -632,7 +740,7 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
     }
     r = fp_fdt_capture_base_image(tls, io, st);
     if (r != 0)
-        return r == -4 ? -4 : -1;
+        return r == -4 ? -4 : r == -3 ? -3 : r == FP_CAPTURE_NO_PICTURE ? r : -1;
     st->base_proven = 0;          /* trusted once a finger registers against it */
     st->base_dirty = 0;
     if (fp_trace) {
@@ -663,16 +771,17 @@ int fp_capture_press_ex(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             return -2;
         int slice = quiet_ms < left ? quiet_ms : (int)left;
         int r = fp_capture_image_fdt(tls, io, st, img16, size, slice);
-        if (r == 0 || r == -3 || r == -4)
+        if (r == 0 || r == -3 || r == -4 || r == FP_CAPTURE_NO_PICTURE)
             return r;
         if (end - mono_ms() < 3000)
             return -2;                /* no time left to recalibrate and wait */
         if (stop_if_still_quiet && just_measured && r == -2 && slice == quiet_ms)
             return FP_CAPTURE_STILL_QUIET;   /* silent even after measuring again */
-        just_measured = 1;
-        if (note) note(ctx, r == FP_CAPTURE_REJECTED ? FP_NOTE_REJECTS : FP_NOTE_NO_FINGER);
+        just_measured = r != FP_CAPTURE_BAD_TABLE;
+        if (note) note(ctx, r == FP_CAPTURE_REJECTED ? FP_NOTE_REJECTS :
+                            r == FP_CAPTURE_BAD_TABLE ? FP_NOTE_BAD_TABLE : FP_NOTE_NO_FINGER);
         int c = fp_fdt_recalibrate(tls, io, st, note, ctx);
-        if (c == -3 || c == -4)
+        if (c == -3 || c == -4 || c == FP_CAPTURE_NO_PICTURE)
             return c;
         if (note) note(ctx, FP_NOTE_READY);
     }
@@ -689,7 +798,9 @@ int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
 {
     if (!st->img_base_valid)
         return -1;                     /* nothing to compare a picture with */
+    static int brighter;               /* "brighter" pictures in a row, across calls */
     long end = mono_ms() + (tmo_ms > 0 ? tmo_ms : 1000);
+    int missing = 0;
     fdt_acc.len = 0;
     while (mono_ms() < end) {
         if (io->cancel && *io->cancel)
@@ -699,14 +810,24 @@ int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         if (r == -4) return -4;
         if (r == -3) return -3;
         if (r == 0 && sz == FP_IMG16_BYTES) {
+            missing = 0;
             int v = fp_fdt_check_finger(st, img16);
             TRACE("touch-wake picture: %s", v == 1 ? "a finger" : v == 2 ? "empty" :
                   v == 3 ? "brighter than the empty reader" : v == 0 ? "drift" : "can't judge");
+            brighter = v == 3 ? brighter + 1 : 0;
+            if (brighter >= 4) {
+                /* again and again brighter than the "empty" picture: that one had a finger on */
+                brighter = 0;
+                TRACE("touch-wake: the empty-reader picture looks wrong - measuring again");
+                return FP_CAPTURE_BAD_TABLE;
+            }
             if (v == 2)
                 return -5;             /* the reader is empty */
             *size = sz;
             return 0;                  /* a finger, or maybe one: try it */
         }
+        if (r == -2 && ++missing >= 2)
+            return FP_CAPTURE_NO_PICTURE;   /* two requests in a row went unanswered */
         pause_ms(io, 120);
     }
     return -2;

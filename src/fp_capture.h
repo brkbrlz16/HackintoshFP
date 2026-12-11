@@ -52,7 +52,8 @@ enum {
     FP_NOTE_NO_FINGER = 1,   /* nothing felt for a while: recalibrating */
     FP_NOTE_REJECTS,         /* reader kept firing on non-finger frames: recalibrating */
     FP_NOTE_FINGER_ON,       /* a finger is on the reader during calibration */
-    FP_NOTE_READY            /* recalibrated: ask for the press again */
+    FP_NOTE_READY,           /* recalibrated: ask for the press again */
+    FP_NOTE_BAD_TABLE        /* the table was taken with a finger on: recalibrating */
 };
 typedef void (*fp_note_fn)(void *ctx, int note);
 
@@ -77,6 +78,16 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
  * reader stays silent for another quiet_ms right after measuring the empty reader again - so
  * the caller can reset the reader completely (hfpd does that once per operation). */
 #define FP_CAPTURE_STILL_QUIET (-6)
+/* The table in use was measured with a finger on the reader (the reader reads far above it, or
+ * touch-wake pictures keep coming back brighter than the "empty" one): measure again. */
+#define FP_CAPTURE_BAD_TABLE   (-7)
+/* The reader sends no pictures (a request went unanswered twice). Also returned by
+ * fp_fdt_recalibrate when its empty-reader picture doesn't come. */
+#define FP_CAPTURE_NO_PICTURE  (-8)
+
+/* The reader's empty levels known to be right (a proven calibration's table), or NULL: an
+ * empty-reader sample far below them is taken as a finger on the reader (-2). */
+void fp_fdt_set_reference(const uint8_t table[12]);
 int fp_capture_press_ex(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                         uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
                         fp_note_fn note, void *ctx, int stop_if_still_quiet);

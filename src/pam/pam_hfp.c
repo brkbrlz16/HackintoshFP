@@ -180,6 +180,10 @@ static xpc_object_t call(Session *s, xpc_object_t msg, long wait_s)
     return r;
 }
 
+/* 0.14.4: with no saved calibration hfpd first measures the empty reader - "keep your finger
+ * off" is said instead of "Touch", and "Touch" once it's ready (its first "place" event). */
+static int g_wait_ready;
+
 static void on_event(xpc_object_t ev)
 {
     const char *e = xpc_dictionary_get_string(ev, HFP_KEY_EVENT);
@@ -188,8 +192,20 @@ static void on_event(xpc_object_t ev)
     if (!strcmp(e, HFP_EV_RETRY))
         tty_say(msg && !strcmp(msg, "not recognised - try again") ? "Fingerprint not recognised - try again"
                                                                    : (msg ? msg : "Try again"));
-    else if (!strcmp(e, HFP_EV_CALIBRATING))
-        tty_say("(Not feeling a finger - if one is resting on the reader, lift it off)");
+    else if (!strcmp(e, HFP_EV_PLACE) && g_wait_ready) {
+        g_wait_ready = 0;
+        tty_say("Touch the fingerprint reader now");
+    } else if (!strcmp(e, HFP_EV_CALIBRATING)) {
+        if (msg && strstr(msg, "keep your finger off"))
+            return;                                   /* already said */
+        if (!msg || strstr(msg, "no finger detected")) {
+            tty_say("(Not feeling a finger - if one is resting on the reader, lift it off)");
+        } else {
+            char b[300];
+            snprintf(b, sizeof(b), "(%s)", msg);
+            tty_say(b);
+        }
+    }
 }
 
 /* The terminal app sudo was started from (for the GUI's panel): walk up the parent processes
@@ -272,7 +288,9 @@ static int run(pam_handle_t *pamh, const Options *o, const char *user)
 
     xpc_object_t reply = NULL;
     if (have) {
-        say(pamh, "Touch the fingerprint reader (Ctrl-C to type your password)");
+        g_wait_ready = access(HFP_HOME "/baseline.bin", F_OK) != 0;
+        say(pamh, g_wait_ready ? "Keep your finger off the reader for a moment (Ctrl-C to type your password)"
+                               : "Touch the fingerprint reader (Ctrl-C to type your password)");
         reply = call(s, msg, o->timeout + 15);
     }
     xpc_release(msg);

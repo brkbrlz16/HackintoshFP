@@ -589,6 +589,11 @@ static void trace_log(const char *fmt, ...)
     logf_("debug: %s", b);
 }
 
+static void engine_log(const char *msg)
+{
+    logf_("reader: %s", msg);
+}
+
 /* fp_usb: the reader refused the CDC set-up without interface 0 - lend it to the session */
 static int lend_iface0(void)
 {
@@ -2436,6 +2441,7 @@ int main(int argc, char **argv)
     hfp_engine_init(&g_engine, &tr, HFP_KEY_FILE);
     g_trace = access(DEBUG_FLAG, F_OK) == 0;
     fp_trace = trace_log;
+    hfp_engine_log = engine_log;
     fp_usb_free_iface0 = lend_iface0;
     {
         /* 0.14.2 and older suspended the reader by hand: one left that way stays suspended

@@ -3,6 +3,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -97,7 +98,7 @@ static int ensure_paired(hfp_engine *e)
     uint8_t key[32], want[32], got[32];
     int present = 0;
     e->repaired = 0;
-    if (hfp_key_load(e->key_path, key) == 0 && fp_key_hash(key, want) == 0 &&
+    if (!e->force_pair && hfp_key_load(e->key_path, key) == 0 && fp_key_hash(key, want) == 0 &&
         read_hash(&e->io, got, &present) == 0 && present && memcmp(want, got, 32) == 0) {
         memset(key, 0, sizeof(key));
         return 0;
@@ -177,18 +178,79 @@ static void note_cb(void *ctx, int n)
         ev.ev = HFP_EV_CALIBRATING;
         ev.message = "touches didn't register as a finger - measuring the empty reader again";
     }
+    else if (n == FP_NOTE_BAD_TABLE) {
+        ev.ev = HFP_EV_CALIBRATING;
+        ev.message = "the reader was calibrated with a finger on it - measuring the empty reader again";
+    }
     else if (n == FP_NOTE_FINGER_ON) { ev.ev = HFP_EV_LIFT; ev.message = "a finger is on the reader"; }
     else if (n == FP_NOTE_READY) ev.ev = HFP_EV_PLACE;
     else return;
     fn(pair[1], &ev);
 }
 
-int hfp_engine_begin(hfp_engine *e)
+void (*hfp_engine_log)(const char *msg);
+
+static void elog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void elog(const char *fmt, ...)
+{
+    char b[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (hfp_engine_log) hfp_engine_log(b);
+    else if (fp_trace) fp_trace("%s", b);
+}
+
+/* Chip ID and factory data (OTP): the sensor settings and the saved calibration depend on them.
+ * Right after a wake a read can fail; they never change, so the values from earlier in this run
+ * stand in. Without either, nothing is saved (a calibration filed under the wrong reader would
+ * never load again). */
+static void read_identity(hfp_engine *e)
+{
+    uint16_t chip = 0, len = 0;
+    uint8_t otp[sizeof(e->otp)];
+    int tries_c = 0, tries_o = 0;
+    for (; tries_c < 3 && !chip; tries_c++) {
+        uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16];
+        uint16_t rl = sizeof(rsp);
+        if (fp_cmd_wait(&e->io, FP_CMD_CHIPREG_READ, q, 5, rsp, &rl, 500) == 0 && rl >= 3)
+            chip = (uint16_t)(rsp[1] | (rsp[2] << 8));
+    }
+    for (; tries_o < 3 && !len; tries_o++) {
+        uint8_t z[2] = { 0, 0 };
+        uint16_t rl = sizeof(otp);
+        if (fp_cmd_wait(&e->io, FP_CMD_READ_OTP, z, 2, otp, &rl, 800) == 0 && rl >= 16)
+            len = rl;
+    }
+    int fresh = chip && len;
+    if (fresh && e->have_good && (chip != e->good_chipid || len != e->good_otp_len ||
+                                  memcmp(otp, e->good_otp, len) != 0) && fp_trace)
+        fp_trace("session: the reader's factory data differ from earlier in this run - using the new");
+    if (fresh) {
+        e->good_chipid = chip;
+        memcpy(e->good_otp, otp, len);
+        e->good_otp_len = len;
+        e->have_good = 1;
+    }
+    e->otp_ok = fresh || e->have_good;
+    e->chipid = e->have_good ? e->good_chipid : chip;
+    e->otp_len = e->have_good ? e->good_otp_len : len;
+    if (e->have_good) memcpy(e->otp, e->good_otp, e->good_otp_len);
+    else if (len) memcpy(e->otp, otp, len);
+    if (fp_trace)
+        fp_trace("session: chip 0x%04x, factory data %u bytes (%s; %d+%d reads)", e->chipid,
+                 e->otp_len, fresh ? "read now" : e->have_good ? "READ FAILED - using earlier values" :
+                 "READ FAILED - nothing will be saved", tries_c, tries_o);
+}
+
+static int begin_once(hfp_engine *e)
 {
     static const uint8_t ds[2] = { 1, 2 }, z2[2] = { 0, 0 };
     if (e->open)
         return 0;
     e->err[0] = 0;
+    e->no_picture = 0;
     int r = open_transport(e);
     if (r)
         return r;
@@ -199,12 +261,9 @@ int hfp_engine_begin(hfp_engine *e)
     r = ensure_paired(e);
     if (r) { e->tr.close(e->tr.ctx, &e->io); return r; }
 
-    e->chipid = 0; e->otp_len = 0;
-    { uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16]; uint16_t rl = sizeof(rsp);
-      if (fp_cmd_wait(&e->io, FP_CMD_CHIPREG_READ, q, 5, rsp, &rl, 500) == 0 && rl >= 3)
-          e->chipid = (uint16_t)(rsp[1] | (rsp[2] << 8)); }
-    { uint8_t z[2] = { 0, 0 }; uint16_t rl = sizeof(e->otp);
-      if (fp_cmd_wait(&e->io, FP_CMD_READ_OTP, z, 2, e->otp, &rl, 500) == 0) e->otp_len = rl; }
+    if (e->repaired && fp_trace)
+        fp_trace("session: wrote a fresh pairing key to the reader");
+    read_identity(e);
     fp_sensor_config(&e->io, e->otp, e->otp_len, e->chipid, &e->st);
 
     e->tls = NULL;
@@ -230,6 +289,7 @@ int hfp_engine_begin(hfp_engine *e)
     }
 
     if (fp_base_load(&e->st, e->chipid, e->otp, e->otp_len) == 0) {
+        fp_fdt_set_reference(e->st.down_base);
         if (fp_trace) {
             char t[64];
             fp_trace("session: saved calibration %s (table %s)", fp_base_path(),
@@ -237,22 +297,70 @@ int hfp_engine_begin(hfp_engine *e)
         }
     } else {
         void *pair[3] = { NULL, NULL, NULL };
+        uint8_t ref[12];
         if (fp_trace) fp_trace("session: no saved calibration - measuring the empty reader");
+        if (fp_base_peek_table(ref) == 0)
+            fp_fdt_set_reference(ref);      /* the file's levels, even if it's not for this read */
         r = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, pair);
         if (r == -4) {
             if (e->tls) { fp_tls_free(e->tls); e->tls = NULL; }
             e->tr.close(e->tr.ctx, &e->io);
             return HFP_E_CANCELLED;
         }
+        if (r == FP_CAPTURE_NO_PICTURE)
+            e->no_picture = 1;
         /* any other failure heals during capture (self-repairing press wait) */
     }
     e->open = 1;
     return 0;
 }
 
+/* The reader takes commands but sends no pictures (seen after a shutdown; booting Windows,
+ * which re-pairs it, cured it): write a fresh pairing key and start a new session. At most once
+ * an hour. HFP_E_* */
+static int recover_pictures(hfp_engine *e)
+{
+    long now = now_ms();
+    if (e->pic_repair_ms && now - e->pic_repair_ms < 3600 * 1000L) {
+        snprintf(e->err, sizeof(e->err), "the reader sends no pictures (it was re-paired less "
+                 "than an hour ago)");
+        elog("the reader sends no pictures - not re-pairing again within the hour");
+        return HFP_E_IO;
+    }
+    e->pic_repair_ms = now;
+    elog("the reader sends no pictures - writing a fresh pairing key and starting over");
+    if (e->open) hfp_engine_end(e);
+    e->force_pair = 1;
+    int r = begin_once(e);
+    e->force_pair = 0;
+    if (r)
+        elog("re-pairing for missing pictures failed: %s", e->err[0] ? e->err : "?");
+    else if (e->no_picture)
+        elog("re-paired, but the reader still sends no pictures");
+    else
+        elog("re-paired%s - pictures are coming again", e->repaired ? "" : " (key unchanged)");
+    return r;
+}
+
+int hfp_engine_begin(hfp_engine *e)
+{
+    if (e->open)
+        return 0;
+    int r = begin_once(e);
+    if (r == 0 && e->no_picture) {
+        int rr = recover_pictures(e);
+        if (rr == HFP_E_IO && !e->open)
+            return begin_once(e);    /* within the hour: open anyway, the waits say the rest */
+        return rr;
+    }
+    return r;
+}
+
 static void save_base(hfp_engine *e)
 {
-    if (e->st.base_proven && e->st.base_dirty &&
+    if (e->st.base_proven && e->st.base_valid)
+        fp_fdt_set_reference(e->st.down_base);   /* a finger registered against it: right */
+    if (e->st.base_proven && e->st.base_dirty && e->otp_ok &&
         fp_base_save(&e->st, e->chipid, e->otp, e->otp_len) == 0) {
         e->st.base_dirty = 0;
         if (fp_trace) {
@@ -301,6 +409,8 @@ static void emit(hfp_event_fn fn, void *ctx, const char *ev, int stage, int stag
     fn(ctx, &x);
 }
 
+#define E_NO_PICTURE (-1000)        /* internal: the reader sends no pictures */
+
 /* Start over: close the session and open a new one (sensor reset, settings sent again, new TLS
  * session), then measure the empty reader from scratch - not seeded with the old table, as on
  * the very first run. The saved calibration is replaced only once a finger proves the new one. */
@@ -318,14 +428,18 @@ static int full_reset(hfp_engine *e)
         int rr = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, p3);
         if (rr == -4 || e->cancel) r = HFP_E_CANCELLED;
         else if (rr == -3) r = HFP_E_IO;
-        else e->st.base_dirty = 1;          /* saved once a finger proves it */
+        else if (rr == FP_CAPTURE_NO_PICTURE) r = E_NO_PICTURE;
+        else if (rr == 0) e->st.base_dirty = 1;          /* saved once a finger proves it */
+        else if (fp_trace) fp_trace("full reset: measuring the empty reader failed (%d) - "
+                                    "carrying on with the old measurement", rr);
     }
-    if (fp_trace) fp_trace("full reset: %s", r ? (e->err[0] ? e->err : "failed") : "reader ready");
+    if (fp_trace) fp_trace("full reset: %s", r == E_NO_PICTURE ? "the reader sends no pictures" :
+                           r ? (e->err[0] ? e->err : "failed") : "reader ready");
     return r;
 }
 
-/* One press -> the 8-bit image the matcher wants. HFP_E_* */
-static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev, void *ctx)
+/* One press -> the 8-bit image the matcher wants. HFP_E_*, or E_NO_PICTURE */
+static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev, void *ctx)
 {
     static uint8_t img16[FP_IMG16_BYTES];
     uint16_t size = 0;
@@ -342,10 +456,22 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
             if (win > left) win = left;
             if (win <= 0 || e->cancel) { r = -2; break; }
             r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win);
+            if (r == FP_CAPTURE_BAD_TABLE) {
+                /* the "empty" picture had a finger on it: measure again (it waits for a lift)
+                 * and keep looking */
+                void *p3[3] = { (void *)(uintptr_t)ev, ctx, NULL };
+                note_cb(p3, FP_NOTE_BAD_TABLE);
+                int rr = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, p3);
+                if (rr == -4 || e->cancel) return HFP_E_CANCELLED;
+                if (rr == -3) return HFP_E_IO;
+                if (rr == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
+                continue;
+            }
             if (r != -5)
                 break;
             if (e->io.sleep_ms) e->io.sleep_ms(e->io.ctx, 100);   /* empty: look again */
         }
+        if (r == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
         if (r == 0) {
             e->polled = 1;
         } else if (r == -5 || r == -2) {
@@ -358,6 +484,7 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
                 int rr = fp_fdt_recalibrate(e->tls, &e->io, &e->st, note_cb, p3);
                 if (rr == -4 || e->cancel) return HFP_E_CANCELLED;
                 if (rr == -3) return HFP_E_IO;
+                if (rr == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
                 if (rr == 0) e->recal_after_wake = 1;
             }
             r = -2;
@@ -380,7 +507,7 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
             emit(ev, ctx, HFP_EV_CALIBRATING, 0, 0, 0,
                  "still no finger detected - resetting the reader completely");
             int rr = full_reset(e);
-            if (rr) return rr;
+            if (rr) return rr;                 /* incl. E_NO_PICTURE */
             if (e->cancel) return HFP_E_CANCELLED;
             emit(ev, ctx, HFP_EV_PLACE, 0, 0, 0, NULL);
             budget -= (int)(now_ms() - t1);
@@ -389,6 +516,7 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
                                  e->press_quiet_ms, note_cb, pair);
         }
     }
+    if (r == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
     if (r == -4 || e->cancel) return HFP_E_CANCELLED;
     if (r == -3) return HFP_E_IO;
     if (r != 0 || size != FP_IMG16_BYTES) return HFP_E_TIMEOUT;
@@ -397,6 +525,34 @@ static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev,
     fp_img16_to8_sigfm(img16, e->st.img_base_valid ? e->st.img_base : NULL,
                        FP_IMG_W, FP_IMG_H, 1, gray8);
     return 0;
+}
+
+/* capture_once, and if the reader sends no pictures: re-pair it once and wait again */
+static int capture(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_fn ev, void *ctx)
+{
+    long t0 = now_ms();
+    int r = capture_once(e, gray8, total_ms, ev, ctx);
+    if (r != E_NO_PICTURE)
+        return r;
+    emit(ev, ctx, HFP_EV_CALIBRATING, 0, 0, 0,
+         "the reader stopped sending pictures - pairing it again");
+    int rr = recover_pictures(e);
+    if (rr == 0 && e->no_picture) rr = HFP_E_IO;
+    if (rr) {
+        if (!e->err[0]) snprintf(e->err, sizeof(e->err), "the reader sends no pictures");
+        return rr == HFP_E_CANCELLED ? rr : HFP_E_IO;
+    }
+    if (e->cancel) return HFP_E_CANCELLED;
+    emit(ev, ctx, HFP_EV_PLACE, 0, 0, 0, NULL);
+    int left = total_ms - (int)(now_ms() - t0);
+    if (left < 1000) return HFP_E_TIMEOUT;
+    r = capture_once(e, gray8, left, ev, ctx);
+    if (r == E_NO_PICTURE) {
+        snprintf(e->err, sizeof(e->err), "the reader sends no pictures, even after re-pairing");
+        elog("the reader still sends no pictures after re-pairing");
+        return HFP_E_IO;
+    }
+    return r;
 }
 
 static void wait_lift(hfp_engine *e, hfp_event_fn ev, void *ctx)

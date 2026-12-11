@@ -1274,6 +1274,26 @@ static void test_engine(void)
     fp_trace = NULL;
     CHECK(n_trace >= 2);
 
+    /* 0.14.4: the reader stops sending pictures (seen after a shutdown): one fresh pairing key,
+     * and the same request goes on; a second time within the hour it says so instead */
+    hfp_engine_end(&e);
+    g_em.no_pictures = 1; g_em.pictures_on_pair = 1;
+    g_em.down_on_arm = 1; g_em.down_every_arm = 1; g_em.arms = 0;
+    e.pic_repair_ms = 0;
+    { int w0 = g_em.writes;
+      int vr = hfp_engine_verify(&e, c, 2, 12, 1, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != 0) fprintf(stderr, "no-picture verify -> %d (%s)\n", vr, e.err);
+      CHECK(vr == 0 && match == 1 && g_em.writes == w0 + 1 && e.pic_repair_ms != 0); }
+    g_em.no_pictures = 1; g_em.pictures_on_pair = 1;
+    { int w0 = g_em.writes;
+      int vr = hfp_engine_verify(&e, c, 2, 8, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == HFP_E_IO && g_em.writes == w0); }
+    g_em.no_pictures = 0; g_em.pictures_on_pair = 0;
+    hfp_engine_end(&e);
+    /* the factory data read fails at a session start: the values from earlier stand in */
+    g_em.otp_fail_count = 3;
+    CHECK(hfp_engine_begin(&e) == 0 && e.otp_ok && e.otp_len == 64 && e.have_good);
+
     /* the reader vanishes mid-wait (USB reset, wake): an I/O error, never "cancelled" */
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;
     e.press_quiet_ms = 5000;
@@ -1334,6 +1354,47 @@ static void test_lift_reading(void)
     CHECK(!fp_fdt_lift_reading_ok(&empty, raw));
 }
 
+/* 0.14.4: an "empty" measurement with a finger on is refused (known empty levels), a table taken
+ * with a finger on is spotted (the reader reads far above it), pictures that never come say so */
+static void test_tables(void)
+{
+    mock_dev m; fp_io io; fp_sensor_state st;
+    memset(&st, 0, sizeof(st)); st.fdt_delta = 21; st.w = FP_IMG_W; st.h = FP_IMG_H;
+    mock_init(&m); mock_attach(&m, &io);
+    m.manual_sample = 1;
+    fp_fdt_set_reference(NULL);
+    CHECK(fp_fdt_sample_base(NULL, &io, &st) == 0);         /* raw 0x0140: the empty level */
+    uint8_t good[12]; memcpy(good, st.down_base, 12);
+    fp_fdt_set_reference(good);
+    m.sample_finger = 1;
+    CHECK(fp_fdt_sample_base(NULL, &io, &st) == -2);        /* far below it: a finger */
+    CHECK(memcmp(st.down_base, good, 12) == 0);             /* the table is untouched */
+    CHECK(fp_fdt_sample_base(NULL, &io, &st) == 0);         /* lifted: measured */
+    /* without known levels the finger's reading is taken... */
+    fp_fdt_set_reference(NULL);
+    m.sample_finger = 1;
+    CHECK(fp_fdt_sample_base(NULL, &io, &st) == 0 && memcmp(st.down_base, good, 12) != 0);
+    /* ...and the reader then reads far above that table: spotted while waiting */
+    uint8_t img16[FP_IMG16_BYTES]; uint16_t sz = 0;
+    m.odd_on_arm = 1;
+    CHECK(fp_capture_image_fdt(NULL, &io, &st, img16, &sz, 1500) == FP_CAPTURE_BAD_TABLE);
+    m.odd_on_arm = 0;
+    /* a finger is felt but the picture never comes: asked again, then "no pictures" */
+    st.img_base_valid = 0;
+    m.no_pictures = 1; m.down_on_arm = 1; m.down_every_arm = 1; m.arms = 0;
+    int before = m.ncmds;
+    long t0 = now_ms();
+    int r = fp_capture_image_fdt(NULL, &io, &st, img16, &sz, 6000);
+    CHECK(r == FP_CAPTURE_NO_PICTURE && now_ms() - t0 < 4000);
+    int asks = 0;
+    for (int i = before; i < m.ncmds && i < MOCK_MAX_LOG; i++) asks += m.cmd_log[i] == 0x20;
+    CHECK(asks == 2);
+    /* the empty-reader picture never comes: the recalibration says so */
+    m.down_on_arm = 0; m.down_every_arm = 0;
+    CHECK(fp_fdt_recalibrate(NULL, &io, &st, NULL, NULL) == FP_CAPTURE_NO_PICTURE);
+    fp_fdt_set_reference(NULL);
+}
+
 
 static void test_settings(void)
 {
@@ -1360,6 +1421,7 @@ int main(void)
 {
     test_no_hang_with_finger_on();
     test_lift_reading();
+    test_tables();
     test_store();
     test_settings();
     test_policy();

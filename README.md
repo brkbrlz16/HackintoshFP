@@ -15,7 +15,7 @@ MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
 | 4. Lock screen and admin dialogs | done |
 | 4b. Switches for the pane, lock-screen message, wake on a dark display, macOS password prompts, Touch ID-style panel for admin requests and sudo, `hfpctl doctor` / `calibrate` / `debug` (0.13) | done |
 | 5. Fingerprint & Password pane + admin panel: the **HackintoshFPGUI** repo, its own installer | done |
-| 6. USB suspend while unused (default on), wake by touch that unlocks with the waking finger, `hfpctl pause` / `resume`, an uninstaller that removes everything (0.14.1-0.14.3; 0.14.3: macOS's own idle suspend, a detailed reader log with `hfpctl debug on`) | **this build** |
+| 6. USB suspend while unused (default on), wake by touch that unlocks with the waking finger, `hfpctl pause` / `resume`, an uninstaller that removes everything (0.14.1-0.14.4; 0.14.3: macOS's own idle suspend, a detailed reader log with `hfpctl debug on`; 0.14.4: calibration taken with a finger on is refused or redone, re-pairing when the reader stops sending pictures) | **this build** |
 
 ## The reader
 

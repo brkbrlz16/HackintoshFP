@@ -116,6 +116,20 @@ int fp_base_load(fp_sensor_state *st, uint16_t chipid,
     return fp_base_parse(buf, (size_t)n, chipid, otp, otp_len, st);
 }
 
+int fp_base_peek_table(uint8_t table[12])
+{
+    uint8_t buf[32];
+    int fd = open(fp_base_path(), O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n != (ssize_t)sizeof(buf) || get32(buf) != MAGIC || get32(buf + 4) != 1)
+        return -1;
+    memcpy(table, buf + 20, 12);
+    return 0;
+}
+
 int fp_base_forget(void)
 {
     return unlink(fp_base_path()) == 0 ? 0 : -1;

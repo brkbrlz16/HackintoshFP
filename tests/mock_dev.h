@@ -47,6 +47,11 @@ typedef struct mock_dev {
     int      gone;                    /* the device vanished: every read/write fails */
     int      finger_resting;          /* a finger stays on: every 0x20 shows it (FDT says nothing) */
     int      rest_after_pics;         /* ...but only after this many empty pictures */
+    int      no_pictures;             /* 0x20 goes unanswered (the post-shutdown state) */
+    int      pictures_on_pair;        /* ...until a pairing key is written (0xE0) */
+    int      sample_finger;           /* this many 0x36 samples read a finger (raw 0x00C0) */
+    int      odd_on_arm;              /* each 0x32 arm also reports event 0x80 (raw 0x0140) */
+    int      otp_fail_count;          /* OTP reads that go unanswered */
 
     /* internals */
     uint8_t  tx[4096];

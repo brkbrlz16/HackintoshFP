@@ -94,6 +94,7 @@ static void handle(mock_dev *m, const uint8_t *f)
         }
         break;
     case 0xA6:
+        if (m->otp_fail_count > 0) { m->otp_fail_count--; break; }
         push_frame(m, 0xA6, m->otp, 64);
         break;
     case 0xA2: {
@@ -109,6 +110,7 @@ static void handle(mock_dev *m, const uint8_t *f)
     case 0x20: {               /* SetMode Image: push the test image frame */
         int resting = m->finger_resting;
         if (resting && m->rest_after_pics > 0) { m->rest_after_pics--; resting = 0; }
+        if (m->no_pictures) { m->finger_down = 0; break; }
         if (!m->finger_down && !resting && m->base_payload_len)
             push_frame(m, 0x20, m->base_payload, m->base_payload_len);
         else if (m->img_payload_len)
@@ -121,11 +123,16 @@ static void handle(mock_dev *m, const uint8_t *f)
             mock_push_fdt(m, 0x200);
         break;
     case 0x36:                 /* FDT manual sample */
-        if (m->manual_sample)
+        if (m->manual_sample && m->sample_finger > 0) {
+            m->sample_finger--;
+            mock_push_fdt_raw(m, 0x100, 0x00C0);          /* a finger's level */
+        } else if (m->manual_sample)
             mock_push_fdt(m, 0x100);
         break;
     case 0x32:                 /* arm finger-down */
         m->arms++;
+        if (m->odd_on_arm)
+            mock_push_fdt(m, 0x80);
         if (m->down_on_arm && (m->arms == m->down_on_arm ||
                                (m->down_every_arm && m->arms > m->down_on_arm))) {
             mock_push_fdt(m, 0x2);
@@ -152,6 +159,7 @@ static void handle(mock_dev *m, const uint8_t *f)
         /* production write: parse TLV, store the 0xBB010003 white-box record,
          * recompute the key hash the way the real MCU would. */
         m->writes++;
+        if (m->pictures_on_pair) m->no_pictures = 0;
         uint16_t p = 0;
         while (p + 8 <= dlen) {
             uint32_t t = (uint32_t)data[p] | ((uint32_t)data[p+1]<<8) |

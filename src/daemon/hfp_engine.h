@@ -59,6 +59,14 @@ typedef struct hfp_engine {
     uint8_t    otp[256];
     uint16_t   otp_len;
     int        repaired;      /* the last session start re-paired the reader */
+    int        otp_ok;        /* chip ID and factory data read (or known from earlier) */
+    int        have_good;     /* good_* hold this reader's values from earlier in this run */
+    uint16_t   good_chipid;
+    uint8_t    good_otp[256];
+    uint16_t   good_otp_len;
+    int        force_pair;    /* the next session start writes a fresh pairing key */
+    int        no_picture;    /* the last session start got no empty-reader picture */
+    long       pic_repair_ms; /* CLOCK_MONOTONIC ms of the last re-pair for missing pictures */
     volatile int cancel;
     char       err[200];
     int        calib_wait_ms;  /* hfp_engine_calibrate: time to lift a finger first (tests: 0) */
@@ -90,6 +98,10 @@ typedef struct hfp_cand {
 } hfp_cand;
 
 void hfp_engine_init(hfp_engine *e, const hfp_transport *tr, const char *key_path);
+
+/* Optional (hfpd sets it): things worth a line in the normal log - re-pairing because the reader
+ * sent no pictures, and what came of it. */
+extern void (*hfp_engine_log)(const char *msg);
 
 /* Open a session if none is open. HFP_E_* */
 int  hfp_engine_begin(hfp_engine *e);
