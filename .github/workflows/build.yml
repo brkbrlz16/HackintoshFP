@@ -165,7 +165,7 @@ jobs:
             exit 1
           fi
 
-          ls -ld /usr/local /usr/local/hack-touchid /Library/Security/HackintoshFP
+          ls -ld /usr/local /usr/local/hackintoshfp /Library/Security/HackintoshFP
           ls -l /Library/Security/HackintoshFP/pam_hfp.so
           test -L /usr/local/bin/hfp-uninstall
           { sudo hfp-sudo enable && sudo hfp-sudo disable; } \
@@ -181,7 +181,7 @@ jobs:
           hfpctl settings | tee /tmp/settings.txt
           grep -q '^unlock.*: off' /tmp/settings.txt
           grep -q '^USB suspend.*: on' /tmp/settings.txt
-          test -x /usr/local/hack-touchid/bin/hfp-service
+          test -x /usr/local/hackintoshfp/bin/hfp-service
           grep -q '^macOS password prompts.*: off' /tmp/settings.txt
           hfpctl set unlock off
           hfpctl settings | grep -q '^unlock.*: off'
@@ -267,7 +267,7 @@ jobs:
 
       - name: Lock-screen agent and admin dialogs (real authd, no reader)
         run: |
-          AA=/usr/local/hack-touchid/HFPAgent.app
+          AA=/usr/local/hackintoshfp/HFPAgent.app
           codesign --verify --strict "$AA"
           codesign -dv "$AA" 2>&1 | grep -q 'flags=.*runtime'
           codesign -dr - "$AA" 2>&1 | tee /dev/stderr | grep -q 'certificate leaf' \
@@ -295,7 +295,7 @@ jobs:
           sudo security authorizationdb read "$CIR" | grep -q '<string>org.hackintoshfp.fingerprint</string>'
 
           set +e
-          sudo perl -e 'alarm 60; exec @ARGV' /usr/local/hack-touchid/bin/hfp-authcheck "$CIR"
+          sudo perl -e 'alarm 60; exec @ARGV' /usr/local/hackintoshfp/bin/hfp-authcheck "$CIR"
           rc=$?
           set -e
 
@@ -322,7 +322,7 @@ jobs:
             exit 1
           fi
           test ! -e "$PLUG"
-          test ! -e /usr/local/hack-touchid
+          test ! -e /usr/local/hackintoshfp
           test ! -e /Library/Security/HackintoshFP
           test ! -e /usr/local/bin/hfp-uninstall
           if grep -q pam_hfp /etc/pam.d/sudo_local 2>/dev/null; then
