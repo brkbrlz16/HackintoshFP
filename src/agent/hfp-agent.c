@@ -957,6 +957,9 @@ refresh_settings (void)
   xpc_release (msg);
 }
 
+static int ax_reported = -1;            /* what the last hello told hfpd about Accessibility */
+static void say_hello (void);
+
 /* Every 0.4 s on q, while the screen is not locked. */
 static void
 tick (void)
@@ -969,6 +972,14 @@ tick (void)
 
   if (++n % 40 == 1)
     refresh_settings ();                /* every ~16 s: the pane may have flipped the switch */
+  /* 0.14.7: Accessibility switched on (or off) while running - macOS can report the change to
+   * a running process, and then nothing restarted us, so hfpd (and the pane, and doctor)
+   * kept saying it was off. Tell hfpd whenever it differs from what we last said. */
+  if (n % 25 == 0 && ax_reported >= 0 && (AXIsProcessTrusted () ? 1 : 0) != ax_reported)
+    {
+      logf_ ("Accessibility now reads as %s - telling hfpd", ax_reported ? "off" : "allowed");
+      say_hello ();
+    }
   if (n % 9000 == 0 && log_path[0])     /* hourly: keep the log a sensible size */
     hfp_log_rotate (log_path, 1024 * 1024, 2, 0);
   /* Accessibility off: macOS answers that once per process, so start afresh every minute to
@@ -1048,7 +1059,8 @@ say_hello (void)
   xpc_object_t hello = xpc_dictionary_create (NULL, NULL, 0);
 
   xpc_dictionary_set_string (hello, HFP_KEY_OP, HFP_OP_AGENT_HELLO);
-  xpc_dictionary_set_bool (hello, HFP_KEY_ACCESSIBILITY, AXIsProcessTrusted () ? true : false);
+  ax_reported = AXIsProcessTrusted () ? 1 : 0;
+  xpc_dictionary_set_bool (hello, HFP_KEY_ACCESSIBILITY, ax_reported ? true : false);
   xpc_connection_send_message_with_reply (conn, hello, q, ^(xpc_object_t reply) {
     if (xpc_get_type (reply) != XPC_TYPE_DICTIONARY)
       logf_ ("hfpd not reachable yet");

@@ -507,6 +507,24 @@ int fp_fdt_check_finger(const fp_sensor_state *st, const uint8_t *img)
     return 0;
 }
 
+/* Share (per mille) of pixels that differ from the empty-reader picture by more than 24, in
+ * either direction. A finger resting lightly after a touch-wake can be judged "empty" by
+ * fp_fdt_check_finger for seconds while still clearly differing from the empty reader. */
+int fp_fdt_difference(const fp_sensor_state *st, const uint8_t *img)
+{
+    if (!st->img_base_valid)
+        return -1;
+    uint32_t n = 0, tot = 0;
+    for (int r = 1; r < st->h - 1; r++)
+        for (int c = 1; c < st->w - 1; c++) {
+            uint32_t idx = (uint32_t)c + FP_IMG_W * r;
+            uint16_t a = px16(st->img_base, idx), b = px16(img, idx);
+            n += (a > b + 24) || (b > a + 24);
+            tot++;
+        }
+    return tot ? (int)(n * 1000 / tot) : 0;
+}
+
 static int fdt_irq_status(const uint8_t *p, uint16_t plen)
 {
     if (plen < 5 || (p[0] >> 4) != 3)
@@ -821,8 +839,18 @@ int fp_capture_poll_finger(fp_tls *tls, fp_io *io, fp_sensor_state *st,
         if (r == 0 && sz == FP_IMG16_BYTES) {
             missing = 0;
             int v = fp_fdt_check_finger(st, img16);
-            TRACE("touch-wake picture: %s", v == 1 ? "a finger" : v == 2 ? "empty" :
-                  v == 3 ? "brighter than the empty reader" : v == 0 ? "drift" : "can't judge");
+            int dif = fp_fdt_difference(st, img16);
+            TRACE("touch-wake picture: %s (%d.%d%% of pixels differ from the empty reader)",
+                  v == 1 ? "a finger" : v == 2 ? "empty" :
+                  v == 3 ? "brighter than the empty reader" : v == 0 ? "drift" : "can't judge",
+                  dif / 10, dif % 10);
+            if (v == 2 && dif >= FP_POLL_TRY_PERMILLE) {
+                /* judged empty, yet clearly not the empty reader: a finger resting lightly -
+                 * let the matcher decide (a miss costs ~0.1 s and no attempt) */
+                brighter = 0;
+                *size = sz;
+                return 0;
+            }
             brighter = v == 3 ? brighter + 1 : 0;
             if (brighter >= 4) {
                 /* again and again brighter than the "empty" picture: that one had a finger on */

@@ -263,6 +263,11 @@ cured it, as it re-pairs the reader) - the service asks once more, then writes a
 fresh pairing key, as after every Windows boot, and carries on with the same
 request. At most once an hour; the log says `reader: ...` when it happens.
 
+A touch-wake picture judged "empty" that still differs clearly from the empty
+reader (3% of its pixels or more) is matched anyway: a finger resting lightly
+after the wake can read as "empty" for seconds. The debug log gives each
+picture's difference.
+
 After a touch woke the Mac, the service looks for the finger by taking pictures
 for 15 seconds - the whole time, even while the pictures still show an empty
 reader - so the finger that woke the Mac (or one put on a moment later) unlocks
@@ -314,6 +319,10 @@ A bad calibration (taken while a finger was on the reader) makes every finger
 match poorly: recalibrate, and if that alone doesn't help, enroll the finger
 again. Debug images are your fingerprints: they're readable by root only, and
 each is deleted after 24 hours (the switch turns itself off after 24 hours too).
+
+The lock-screen helper tells the service whenever its Accessibility permission
+changes (0.14.8: before, only when it started - switched on later, the pane and
+doctor kept saying it was off).
 
 The detailed reader log has, for every request: the reader's IORegistry ID and
 power state when it's opened, its chip ID and factory data (read now, or the

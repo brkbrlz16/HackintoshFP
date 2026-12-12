@@ -88,6 +88,12 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
 /* The reader's empty levels known to be right (a proven calibration's table), or NULL: an
  * empty-reader sample far below them is taken as a finger on the reader (-2). */
 void fp_fdt_set_reference(const uint8_t table[12]);
+
+/* Per mille of pixels differing from the empty-reader picture by more than 24 (-1: no base).
+ * Touch-wake pictures judged "empty" but differing by at least FP_POLL_TRY_PERMILLE are
+ * matched anyway (a finger resting lightly). */
+int fp_fdt_difference(const fp_sensor_state *st, const uint8_t *img);
+#define FP_POLL_TRY_PERMILLE 30
 int fp_capture_press_ex(fp_tls *tls, fp_io *io, fp_sensor_state *st,
                         uint8_t *img16, uint16_t *size, int total_ms, int quiet_ms,
                         fp_note_fn note, void *ctx, int stop_if_still_quiet);
