@@ -45,10 +45,10 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.14.12"
+#define HFP_VERSION        "0.14.13"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
-#define HFP_HOME           "/usr/local/hack-touchid"
+#define HFP_HOME           "/usr/local/hackintoshfp"
 #define HFP_KEY_FILE       HFP_HOME "/psk.bin"
 #define HFP_USERS_DIR      HFP_HOME "/users"
 #define HFP_POLICY_FILE    HFP_HOME "/policy.bin"

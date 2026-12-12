@@ -40,11 +40,11 @@ static const char *key_path(void)
 {
     static char p[512];
     if (geteuid() == 0) {
-        mkdir("/usr/local/hack-touchid", 0755);
-        snprintf(p, sizeof(p), "/usr/local/hack-touchid/psk.bin");
+        mkdir("/usr/local/hackintoshfp", 0755);
+        snprintf(p, sizeof(p), "/usr/local/hackintoshfp/psk.bin");
     } else {
         const char *home = getenv("HOME");
-        snprintf(p, sizeof(p), "%s/.config/hack-touchid-psk.bin", home ? home : "/tmp");
+        snprintf(p, sizeof(p), "%s/.config/hackintoshfp-psk.bin", home ? home : "/tmp");
     }
     return p;
 }

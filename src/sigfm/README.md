@@ -3,7 +3,7 @@
 These files are the SIGFM fingerprint matcher from the goodix-fp-linux-dev
 libfprint fork, by Matthieu Charette, Natasha England-Elbro and Timur Mangliev,
 licensed **LGPL-2.1-or-later** (see the headers in each file). They are built
-only into `fpmatch`, which links OpenCV.
+into `hfpd` and `fpmatch`, which link OpenCV.
 
 **One change from upstream** (in `sigfm.cpp`, marked "HackintoshFP change"):
 the ordering of matched point pairs compared only the frame keypoint's row,

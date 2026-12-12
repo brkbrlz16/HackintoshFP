@@ -11,7 +11,7 @@
  * real finger against it, or it was re-learned from a finger-lift event.
  * It is tied to this reader by chip ID and a fingerprint of its factory OTP.
  *
- * File: <dir>/baseline.bin, mode 0600 (root: /usr/local/hack-touchid).
+ * File: <dir>/baseline.bin, mode 0600 (root: /usr/local/hackintoshfp).
  *   magic "HTFB" u32, version u32 (1), chipid u16, pad u16, otp_fpr u64,
  *   down_base[12], img_base[FP_IMG16_BYTES]
  */

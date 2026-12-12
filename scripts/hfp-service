@@ -12,7 +12,7 @@
 # Fingers, settings, the stored password and the calibration are not touched.
 set -uo pipefail
 
-HOME_DIR=/usr/local/hack-touchid
+HOME_DIR=/usr/local/hackintoshfp
 STATE="$HOME_DIR/paused"
 SETTINGS="$HOME_DIR/settings"
 SUPPORT="/Library/Application Support/HackintoshFP"

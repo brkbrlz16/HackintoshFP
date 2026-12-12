@@ -64,7 +64,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 authcheck_path() {
   local c
-  for c in "$HERE/hfp-authcheck" "$HERE/bin/hfp-authcheck" /usr/local/hack-touchid/bin/hfp-authcheck; do
+  for c in "$HERE/hfp-authcheck" "$HERE/bin/hfp-authcheck" /usr/local/hackintoshfp/bin/hfp-authcheck; do
     [ -x "$c" ] && { echo "$c"; return 0; }
   done
   return 1
@@ -206,10 +206,18 @@ wrap() {   # RIGHT
   if write_right "$name" "$w" && is_wrapped "$TMP/check.plist"; then
     echo "  ok $name"
   else
-    write_right "$name" "$o" || true
-    security authorizationdb remove "$ORIG$name" >/dev/null 2>&1 || true
-    rm -f "$STATE/$name.plist"
-    echo "  !! $name: could not be changed - left as it was"
+    # Put the original back. Only once macOS reads it back unchanged are the copies dropped;
+    # if that fails, both stay (the copy in authd keeps the password working through the
+    # half-written rule, the file is what 'disable' restores from).
+    if write_right "$name" "$o" && ! is_wrapped "$TMP/check.plist"; then
+      security authorizationdb remove "$ORIG$name" >/dev/null 2>&1 || true
+      rm -f "$STATE/$name.plist"
+      echo "  !! $name: could not be changed - left as it was"
+    else
+      echo "  !! $name: could not be changed, AND putting the original back failed."
+      echo "     The original is kept in: $STATE/$name.plist"
+      echo "     Restore it with: sudo hfp-admin disable $name"
+    fi
     return 1
   fi
 }
@@ -217,7 +225,8 @@ wrap() {   # RIGHT
 unwrap() {   # RIGHT
   local name=$1 b="$STATE/$1.plist" live="$TMP/live.plist"
   [ -f "$b" ] || { echo "  -  $name: not enabled by hfp-admin"; return 0; }
-  if read_right "$name" "$live" && is_wrapped "$live"; then
+  # missing (a failed switch, see wrap) or still switched: write the original back
+  if ! read_right "$name" "$live" || is_wrapped "$live"; then
     if ! write_right "$name" "$b" || is_wrapped "$TMP/check.plist"; then
       echo "  !! $name: could not restore the original - kept the backup in $b"; return 1
     fi

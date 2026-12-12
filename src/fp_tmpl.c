@@ -135,14 +135,14 @@ const char *fp_tmpl_dir(void)
 {
     static char dir[512];
     if (geteuid() == 0) {
-        mkdir("/usr/local/hack-touchid", 0755);
-        snprintf(dir, sizeof(dir), "/usr/local/hack-touchid/prints");
+        mkdir("/usr/local/hackintoshfp", 0755);
+        snprintf(dir, sizeof(dir), "/usr/local/hackintoshfp/prints");
     } else {
         const char *home = getenv("HOME") ? getenv("HOME") : "/tmp";
         char parent[480];
         snprintf(parent, sizeof(parent), "%s/.config", home);
         mkdir(parent, 0700);
-        snprintf(dir, sizeof(dir), "%s/.config/hack-touchid-prints", home);
+        snprintf(dir, sizeof(dir), "%s/.config/hackintoshfp-prints", home);
     }
     mkdir(dir, 0700);
     return dir;

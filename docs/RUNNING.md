@@ -112,7 +112,7 @@ sudo ./fpmatch --recalibrate           # retake the no-finger baseline (rarely n
 
 **Calibration.** The reader only notices a finger relative to a no-finger
 reading. The first run takes one ("Calibrating - keep your finger OFF the
-reader") and saves it to `/usr/local/hack-touchid/baseline.bin` once a real
+reader") and saves it to `/usr/local/hackintoshfp/baseline.bin` once a real
 press has proven it clean. After that there's no "keep your finger off" step:
 just press, like Touch ID. If a finger was resting on the reader while the
 baseline was taken, presses can't register; after 8 seconds without feeling a

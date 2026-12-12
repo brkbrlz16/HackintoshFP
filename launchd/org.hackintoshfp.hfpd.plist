@@ -8,7 +8,7 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/hack-touchid/bin/hfpd</string>
+    <string>/usr/local/hackintoshfp/bin/hfpd</string>
   </array>
 
   <key>MachServices</key>

@@ -829,7 +829,7 @@ static void run_op(op *o)
     /* one full reset at most every 10 minutes: an empty lock screen is silent too */
     if (g_engine.full_resets && hfp_engine_now_ms() - g_engine.full_reset_ms > 10 * 60 * 1000L)
         g_engine.full_resets = 0;
-    /* sudo touch /usr/local/hack-touchid/debug-images: keep every image in the log folder */
+    /* sudo touch /usr/local/hackintoshfp/debug-images: keep every image in the log folder */
     if (access(HFP_HOME "/debug-images", F_OK) == 0)
         snprintf(g_engine.dump_dir, sizeof(g_engine.dump_dir), "%s/images", HFP_LOG_DIR);
     else

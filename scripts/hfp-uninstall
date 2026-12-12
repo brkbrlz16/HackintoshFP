@@ -15,7 +15,7 @@
 # (--purge, the old "remove everything" option, is accepted and changes nothing.)
 set -uo pipefail
 
-HOME_DIR=/usr/local/hack-touchid
+HOME_DIR=/usr/local/hackintoshfp
 PAM_DIR=/Library/Security/HackintoshFP                         # the sudo module (0.13+)
 PLUGIN=/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle
 SUPPORT="/Library/Application Support/HackintoshFP"
@@ -73,7 +73,7 @@ fi
 if [ $admin_left = 1 ]; then
   echo "STOPPED: some admin rules still use the fingerprint plugin, so nothing was removed" >&2
   echo "(removing the plugin now could break those dialogs). Reinstall the package, then run:" >&2
-  echo "  sudo /usr/local/hack-touchid/bin/hfp-uninstall" >&2
+  echo "  sudo /usr/local/hackintoshfp/bin/hfp-uninstall" >&2
   exit 1
 fi
 

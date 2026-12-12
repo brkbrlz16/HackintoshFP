@@ -2,13 +2,13 @@
 # build-pkg.sh - package the daemon as an installer (.pkg). Run after `make daemon`.
 #
 # Installs:
-#   /usr/local/hack-touchid/bin/  hfpd hfpctl hfp-sudo hfp-admin hfp-sign hfp-uninstall hfp-service
+#   /usr/local/hackintoshfp/bin/  hfpd hfpctl hfp-sudo hfp-admin hfp-sign hfp-uninstall hfp-service
 #                                 hfp-pamcheck hfp-authcheck
-#   /usr/local/hack-touchid/lib/  libs/ (OpenCV for hfpd)
+#   /usr/local/hackintoshfp/lib/  libs/ (OpenCV for hfpd)
 #   /Library/Security/HackintoshFP/pam_hfp.so    the sudo module: outside the folder above, so
 #                                 deleting that folder by hand can never leave sudo pointing at a
 #                                 missing module (sudo would stop working)
-#   /usr/local/hack-touchid/HFPAgent.app             lock-screen agent
+#   /usr/local/hackintoshfp/HFPAgent.app             lock-screen agent
 #   /Library/Security/SecurityAgentPlugins/HackintoshFP.bundle   admin-dialog plugin
 #                                 (used only for the rights `hfp-admin enable` switches)
 #   /Library/LaunchDaemons/org.hackintoshfp.hfpd.plist
@@ -22,7 +22,7 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
 R="$T/root"
-H="$R/usr/local/hack-touchid"
+H="$R/usr/local/hackintoshfp"
 PAMDIR="$R/Library/Security/HackintoshFP"
 mkdir -p "$H/bin" "$H/lib/libs" "$R/Library/LaunchDaemons" "$R/Library/LaunchAgents" \
          "$R/Library/Security/SecurityAgentPlugins" "$PAMDIR"

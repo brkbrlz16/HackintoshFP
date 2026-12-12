@@ -8,7 +8,7 @@
 # designated requirement (identifier + certificate), and the permission survives upgrades.
 #
 #   sudo hfp-sign sign [FILE]     create the certificate on first use, then sign FILE
-#                                      (default /usr/local/hack-touchid/HFPAgent.app)
+#                                      (default /usr/local/hackintoshfp/HFPAgent.app)
 #   sudo hfp-sign status
 #   sudo hfp-sign remove          delete the certificate and its keychain (uninstall --purge)
 #
@@ -24,7 +24,7 @@ KC="$DIR/signing.keychain-db"
 PWF="$DIR/signing.keychain.pw"
 CN="HackintoshFP Local Code Signing"
 IDENT="org.hackintoshfp.agent"
-TARGET="${2:-/usr/local/hack-touchid/HFPAgent.app}"
+TARGET="${2:-/usr/local/hackintoshfp/HFPAgent.app}"
 
 TMPD=""
 cleanup() { [ -n "$TMPD" ] && rm -rf "$TMPD"; return 0; }

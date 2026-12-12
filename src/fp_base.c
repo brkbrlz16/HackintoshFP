@@ -69,14 +69,14 @@ const char *fp_base_path(void)
         return p;
     }
     if (geteuid() == 0) {
-        mkdir("/usr/local/hack-touchid", 0755);
-        snprintf(p, sizeof(p), "/usr/local/hack-touchid/baseline.bin");
+        mkdir("/usr/local/hackintoshfp", 0755);
+        snprintf(p, sizeof(p), "/usr/local/hackintoshfp/baseline.bin");
     } else {
         const char *home = getenv("HOME") ? getenv("HOME") : "/tmp";
         char parent[480];
         snprintf(parent, sizeof(parent), "%s/.config", home);
         mkdir(parent, 0700);
-        snprintf(p, sizeof(p), "%s/.config/hack-touchid-baseline.bin", home);
+        snprintf(p, sizeof(p), "%s/.config/hackintoshfp-baseline.bin", home);
     }
     return p;
 }

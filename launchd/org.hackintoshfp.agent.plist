@@ -8,7 +8,7 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/hack-touchid/HFPAgent.app/Contents/MacOS/hfp-agent</string>
+    <string>/usr/local/hackintoshfp/HFPAgent.app/Contents/MacOS/hfp-agent</string>
   </array>
 
   <key>LimitLoadToSessionType</key>

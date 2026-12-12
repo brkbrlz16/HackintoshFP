@@ -11,7 +11,7 @@ What it does on its own:
 - **At startup and after every wake** it checks the reader's pairing and
   re-pairs it to macOS if Windows took it back. No more `fppair --ensure`.
 - Keeps the calibration (`baseline.bin`) and each user's fingers
-  (`/usr/local/hack-touchid/users/<uid>/`, root-only).
+  (`/usr/local/hackintoshfp/users/<uid>/`, root-only).
 - Releases the reader 5 seconds after the last use (and before sleep); macOS
   then suspends its USB port - see "USB power" below.
 - Learns new parts of your finger from confident matches, like fpmatch 0.10.
@@ -69,7 +69,7 @@ hfpctl password set            # store your login password (checked first)
 ```
 Then **System Settings > Privacy & Security > Accessibility**: switch on
 **HFP Agent**. If it isn't listed: click **+**, press **Cmd-Shift-G**, paste
-`/usr/local/hack-touchid/HFPAgent.app`, click Open, switch it on.
+`/usr/local/hackintoshfp/HFPAgent.app`, click Open, switch it on.
 Lock the screen (**Ctrl-Cmd-Q**) and touch the reader.
 
 How it works: when the screen locks, the agent (running in your session) asks
@@ -139,7 +139,7 @@ Only macOS's own prompts are filled: a password field in a process under
 web page. Every keystroke first checks the same field still has focus. If a
 macOS prompt isn't filled, the agent log shows
 `autofill: password field of /System/... (not on the allow list)`; that name
-can be added, one per line, to `/usr/local/hack-touchid/autofill-allow`
+can be added, one per line, to `/usr/local/hackintoshfp/autofill-allow`
 (root-owned, `sudo` to edit). The admin dialog and the lock screen are never
 filled this way; they have their own paths.
 
@@ -369,7 +369,7 @@ calibration, stored passwords, the helper's certificate and Accessibility
 entry, the logs, launchd's "keep stopped" notes, and - if installed - the pane
 and its panel (System Settings closes at the end). A new install starts from
 nothing: every switch off, the reader paired and calibrated again by itself.
-Don't delete `/usr/local/hack-touchid` by hand: the uninstaller is what restores
+Don't delete `/usr/local/hackintoshfp` by hand: the uninstaller is what restores
 macOS's admin rules from the copies kept there.
 (Since 0.13.1 the sudo module lives in `/Library/Security/HackintoshFP`, so even
 deleting that folder by hand no longer breaks sudo.)
@@ -380,7 +380,8 @@ dialog (it doesn't use sudo):
 osascript -e 'do shell script "sed -i \"\" \"/pam_hfp/d\" /etc/pam.d/sudo_local" with administrator privileges'
 ```
 
-The sudo module, the lock-screen agent, the admin-dialog plugin, `hfp-sudo`,
-`hfp-admin`, `hfp-sign` and parts of the service are adapted from
-[RidgeKey](https://github.com/labrouss/ridgeKey) (MIT, see
-`docs/LICENSE-RidgeKey.txt`).
+The service, `hfpctl`, the sudo module, the lock-screen agent, the admin-dialog plugin,
+`hfp-sudo`, `hfp-admin` and `hfp-sign` are ported from
+[RidgeKey](https://github.com/labrouss/ridgeKey) by Konstantinos (labrouss) (MIT, see
+`docs/LICENSE-RidgeKey.txt`). The full list of what came from where is under "Credits and
+licence" in the README.

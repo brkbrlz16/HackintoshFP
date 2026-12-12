@@ -38,11 +38,11 @@
 
 static int load_key(uint8_t key[32])
 {
-    const char *p = geteuid() == 0 ? "/usr/local/hack-touchid/psk.bin" : NULL;
+    const char *p = geteuid() == 0 ? "/usr/local/hackintoshfp/psk.bin" : NULL;
     char up[512];
     if (!p) {
         const char *home = getenv("HOME") ? getenv("HOME") : "/tmp";
-        snprintf(up, sizeof(up), "%s/.config/hack-touchid-psk.bin", home);
+        snprintf(up, sizeof(up), "%s/.config/hackintoshfp-psk.bin", home);
         p = up;
     }
     int fd = open(p, O_RDONLY);
