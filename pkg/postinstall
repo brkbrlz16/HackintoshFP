@@ -65,8 +65,11 @@ fi
 # Admin dialogs turned on earlier: prove macOS still loads the new plugin.
 if ls "/Library/Application Support/HackintoshFP/authdb/"*.plist >/dev/null 2>&1; then
   if "$HOME_DIR/bin/hfp-admin" selftest; then
-    # rights added to the default list since (0.14.10: system.preferences.install - removing a
-    # pane in System Settings); rights already switched are left as they are
+    # 0.14.11: rights an older version switched so that a requirement became optional (0.14.10's
+    # system.preferences.install let System Settings remove panes without asking) are put back
+    # and switched the right way
+    "$HOME_DIR/bin/hfp-admin" repair || echo "WARNING: could not repair an admin right - run: sudo hfp-admin disable"
+    # rights added to the default list since; rights already switched are left as they are
     "$HOME_DIR/bin/hfp-admin" enable >/dev/null 2>&1 || true
   else
     echo "WARNING: admin dialogs may not use the fingerprint - run: sudo hfp-admin disable"

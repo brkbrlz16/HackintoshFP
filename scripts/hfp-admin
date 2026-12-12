@@ -31,6 +31,8 @@ PFX="org.hackintoshfp"
 FP_RULE="$PFX.fingerprint"
 SELFTEST="$PFX.selftest"
 ORIG="$PFX.orig."
+EITHER="$PFX.either."   # 0.14.11: "fingerprint OR the original" for rights that also need an
+                        # entitlement (see qualify)
 PLUGIN="/Library/Security/SecurityAgentPlugins/HackintoshFP.bundle"
 STATE="/Library/Application Support/HackintoshFP/authdb"
 PB=/usr/libexec/PlistBuddy
@@ -89,12 +91,23 @@ rule_list() {
   plutil -extract rule json -o - "$1" 2>/dev/null | tr -d '[]" \t\n' | tr ',' '\n' | sed '/^$/d' || true
 }
 
-is_wrapped() { rule_list "$1" | grep -qx "$FP_RULE"; }
+is_wrapped() { rule_list "$1" | grep -qx -e "$FP_RULE" -e "${EITHER//./\\.}.*"; }
 
-# qualify FILE - can this definition be wrapped? Sets Q_ROOT / Q_ENT; prints the reason if not.
+# qualify FILE - can this definition be wrapped? Sets Q_ROOT / Q_ENT / Q_AND; prints the reason
+# if not.
+#
+# A rule list is "any of" only with k-of-n 1; without it, every entry must pass. So
+# [entitled, authenticate-admin-nonshared] (system.preferences.install: removing a pane in
+# System Settings) means "an entitled app AND an admin's password". 0.14.10 put the gates next to
+# the fingerprint as alternatives, which turned that into "an entitled app OR ..." - System
+# Settings then removed panes without asking at all. Such rights (Q_AND) are wrapped as
+#   [the gates..., EITHER<right>]   with EITHER<right> = any of [fingerprint, the password rule]
+# so every gate is still required. EITHER<right> names the original's password rule itself (not
+# the saved original): the gates are checked at the top, where macOS evaluates "entitled" for
+# the right being asked for.
 qualify() {
   local f=$1 cls r adm=0
-  Q_ROOT=0; Q_ENT=0
+  Q_ROOT=0; Q_ENT=0; Q_AND=0; Q_AUTH=""
   cls="$(get "$f" class)"
   case "$cls" in
     user)
@@ -105,6 +118,9 @@ qualify() {
       return 0 ;;
     rule)
       is_wrapped "$f" && { echo "already enabled"; return 1; }
+      local n kofn
+      n=$(rule_list "$f" | wc -l | tr -d ' ')
+      kofn="$(get "$f" k-of-n)"
       for r in $(rule_list "$f"); do
         case "$r" in
           is-root) Q_ROOT=1 ;;
@@ -114,6 +130,15 @@ qualify() {
         esac
       done
       [ $adm = 1 ] || { echo "not an admin-password rule"; return 1; }
+      Q_AND=0; Q_AUTH=""
+      if [ $((Q_ROOT + Q_ENT)) -gt 0 ] && [ "$n" -gt 1 ] && [ "$kofn" != 1 ]; then
+        # every entry required: keep the gates in front, don't make them optional. Exactly one
+        # password rule may stand next to them (it becomes "fingerprint or that rule").
+        Q_AUTH="$(rule_list "$f" | grep -v -x -e is-root -e entitled)"
+        [ "$(printf '%s\n' "$Q_AUTH" | wc -l | tr -d ' ')" = 1 ] \
+          || { echo "needs several password rules together"; return 1; }
+        Q_AND=1
+      fi
       return 0 ;;
     *) echo "class '${cls:-?}'"; return 1 ;;
   esac
@@ -192,6 +217,44 @@ wrap() {   # RIGHT
   cp "$o" "$STATE/$name.plist"; chmod 644 "$STATE/$name.plist"
   write_right "$ORIG$name" "$o" || { rm -f "$STATE/$name.plist"; echo "  !! $name: could not save the original copy - skipped"; return 1; }
 
+  if [ $Q_AND = 1 ]; then
+    # gates AND (fingerprint OR the original password rule)
+    local e="$TMP/either.plist"
+    write_plist "$e" <<EOF2
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>class</key><string>rule</string>
+  <key>comment</key><string>HackintoshFP: fingerprint, or $Q_AUTH (the password rule of $name).</string>
+  <key>k-of-n</key><integer>1</integer>
+  <key>rule</key><array><string>$FP_RULE</string><string>$Q_AUTH</string></array>
+</dict>
+</plist>
+EOF2
+    if ! write_right "$EITHER$name" "$e"; then
+      security authorizationdb remove "$ORIG$name" >/dev/null 2>&1 || true
+      rm -f "$STATE/$name.plist"
+      echo "  !! $name: could not be changed - left as it was"; return 1
+    fi
+    cp "$o" "$w"
+    for k in rule k-of-n comment; do "$PB" -c "Delete :$k" "$w" >/dev/null 2>&1 || true; done
+    "$PB" -c "Add :rule array" "$w"
+    [ $Q_ROOT = 1 ] && { "$PB" -c "Add :rule:$i string is-root" "$w"; i=$((i + 1)); }
+    [ $Q_ENT = 1 ]  && { "$PB" -c "Add :rule:$i string entitled" "$w"; i=$((i + 1)); }
+    "$PB" -c "Add :rule:$i string $EITHER$name" "$w"
+    "$PB" -c "Add :comment string HackintoshFP: the original's requirements, then fingerprint or its password rule ($EITHER$name)." "$w"
+    if write_right "$name" "$w" && is_wrapped "$TMP/check.plist"; then
+      echo "  ok $name"; return 0
+    fi
+    write_right "$name" "$o" || true
+    security authorizationdb remove "$EITHER$name" >/dev/null 2>&1 || true
+    security authorizationdb remove "$ORIG$name" >/dev/null 2>&1 || true
+    rm -f "$STATE/$name.plist"
+    echo "  !! $name: could not be changed - left as it was"
+    return 1
+  fi
+
   cp "$o" "$w"
   for k in class rule k-of-n group shared timeout allow-root authenticate-user session-owner \
            mechanisms tries extract-password password-only entitled-group vpn-entitled-group; do
@@ -227,7 +290,28 @@ unwrap() {   # RIGHT
     echo "  ok $name: changed since (macOS update?) - left as it is"
   fi
   security authorizationdb remove "$ORIG$name" >/dev/null 2>&1 || true
+  security authorizationdb remove "$EITHER$name" >/dev/null 2>&1 || true
   rm -f "$b"
+}
+
+# Rights switched by an older hfp-admin that made a required gate optional (see qualify): put
+# the original back, then switch them again the right way. 0 = nothing wrong or all fixed.
+cmd_repair() {
+  need_root repair
+  local r live="$TMP/live.plist" fixed=0 fail=0
+  for r in $(enabled_rights); do
+    read_right "$r" "$live" || continue
+    rule_list "$live" | grep -qx "$FP_RULE" || continue          # not the old kind of wrapper
+    qualify "$STATE/$r.plist" >/dev/null || continue
+    [ $Q_AND = 1 ] || continue
+    [ "$(get "$live" k-of-n)" = 1 ] || continue
+    echo "==> $r: an earlier version made one of its requirements optional - fixing"
+    unwrap "$r" || { fail=1; continue; }
+    fixed=1
+    wrap "$r" || fail=1
+  done
+  [ $fixed = 1 ] || [ $fail = 1 ] || echo "nothing to repair"
+  return $fail
 }
 
 enabled_rights() {
@@ -296,6 +380,7 @@ cmd_candidates() {
 
 case "${1:-}" in
   enable)     shift; cmd_enable "$@" ;;
+  repair)     cmd_repair ;;
   disable)    shift; cmd_disable "$@" ;;
   status)     cmd_status ;;
   selftest)   do_selftest ;;

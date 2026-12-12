@@ -172,6 +172,7 @@ installing the package clears it too).
 sudo hfp-admin enable          # System Settings locks, installers, "... wants to make changes"
 hfp-admin status
 sudo hfp-admin disable         # macOS's original rules back, exactly
+sudo hfp-admin repair          # fix rights an older version switched wrongly (see below)
 ```
 Approving needs an **administrator** with enrolled fingers **and** a stored
 password (`hfpctl password set`). A small notice asks you to touch the reader
@@ -183,6 +184,13 @@ approve or step aside, never block.
 `enable` first proves macOS can load the plugin, and keeps a copy of every rule
 it changes; `disable` (and uninstalling) put them back. If admin dialogs ever
 misbehave: `sudo hfp-admin disable` (sudo itself isn't affected).
+Some rights need an entitled app (or root) AND an administrator's password - removing
+a pane in System Settings (`system.preferences.install`) is one. 0.14.10 turned such
+rules into "entitled app OR ...", so System Settings removed panes without asking at
+all. Since 0.14.11 they're switched as "the app's requirement AND (fingerprint OR the
+password)", and the installer repairs rights an older version switched the wrong way
+(`sudo hfp-admin repair` does the same by hand).
+
 `hfp-admin watch` shows which rule a dialog uses; `sudo hfp-admin enable RIGHT`
 adds one that isn't covered.
 
