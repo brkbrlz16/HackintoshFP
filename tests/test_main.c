@@ -1228,18 +1228,29 @@ static void test_engine(void)
     { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
       if (vr != 0) fprintf(stderr, "late finger poll verify -> %d\n", vr);
       CHECK(vr == 0 && match == 1 && e.polled && g_em.rest_after_pics == 0); }
-    /* the reader stays empty: the window runs its full length (no early end on an empty
-     * picture), then the empty reader is measured again and finger detection takes over */
+    /* 0.14.10: a quick tap during the window is caught by the reader's own finger detection,
+     * which watches between the pictures - at once, not at the window's end */
     g_em.finger_resting = 0;
     g_em.rest_after_pics = 0;
+    g_em.arms = 0;
     g_em.down_on_arm = 1; g_em.down_every_arm = 1;
     e.poll_until_ms = hfp_engine_now_ms() + 3000;
     e.recal_after_wake = 0;
     t0 = now_ms();
     { int vr = hfp_engine_verify(&e, c, 2, 8, 1, ev_count, fail_cb, NULL, &match, &score);
-      if (vr != 0) fprintf(stderr, "after-window verify -> %d\n", vr);
-      CHECK(vr == 0 && !e.polled && e.poll_until_ms == 0 && e.recal_after_wake == 1); }
+      if (vr != 0) fprintf(stderr, "tap-in-window verify -> %d\n", vr);
+      CHECK(vr == 0 && match == 1 && e.polled && e.recal_after_wake == 0 && now_ms() - t0 < 2000); }
+    /* the reader stays empty: the window runs its full length (no early end on an empty
+     * picture), then the empty reader is measured again and finger detection takes over */
+    g_em.arms = 0;
+    g_em.down_on_arm = 0; g_em.down_every_arm = 0;     /* nothing felt at all */
+    e.poll_until_ms = hfp_engine_now_ms() + 3000;
+    e.recal_after_wake = 0;
+    t0 = now_ms();
+    { int vr = hfp_engine_verify(&e, c, 2, 6, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == HFP_E_TIMEOUT && !e.polled && e.poll_until_ms == 0 && e.recal_after_wake == 1); }
     CHECK(now_ms() - t0 >= 2800);
+    g_em.down_on_arm = 1; g_em.down_every_arm = 1;
 
     /* 0.14.9 experiment: after a touch-wake the session starts without resetting the sensor or
      * sending it settings; the resting finger is found by picture */

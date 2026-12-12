@@ -275,6 +275,16 @@ until it moves. If the unreset sensor doesn't answer, the session starts over
 the usual way, and once the 15 s are over it's reset as usual too. To go back
 to 0.14.8's way: `sudo hfpctl set wake-keep-sensor off`.
 
+Since 0.14.10 the 15 s after a touch-wake start with two pictures (for a finger
+still resting from the waking touch); after that the reader's own finger
+detection watches, with one picture each second in between. A quick tap could
+fall between two pictures; the finger detection catches it at once, as on the
+normal lock screen.
+
+While the pane is open it asks, over and over, which of your fingers is on the
+reader (`which-finger`), and lights up that finger's tile. Nothing is approved,
+counted or logged for it, and any real request takes the reader from it at once.
+
 After a touch woke the Mac, the service looks for the finger by taking pictures
 for 15 seconds - the whole time, even while the pictures still show an empty
 reader - so the finger that woke the Mac (or one put on a moment later) unlocks

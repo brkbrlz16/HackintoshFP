@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.14.9"
+#define HFP_VERSION        "0.14.10"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -141,6 +141,9 @@
 #define HFP_OP_ENROLL    "enroll"     /* own user + password, root: any */
 #define HFP_OP_VERIFY    "verify"     /* own user, root: any - that user's fingers only */
 #define HFP_OP_IDENTIFY  "identify"   /* root only - every user's fingers */
+#define HFP_OP_WHICH     "which-finger" /* own user (the pane, while open): which of their fingers
+                                       * touches the reader - nothing approved, nothing counted,
+                                       * not logged; any real request takes the reader from it */
 #define HFP_OP_DELETE    "delete"     /* own user + password, root: any */
 #define HFP_OP_RENAME    "rename"     /* own user, root: any */
 #define HFP_OP_PASSWORD  "password"   /* own user, root: any - re-enables fingerprint */

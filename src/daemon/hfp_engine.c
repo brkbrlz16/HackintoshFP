@@ -539,12 +539,28 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
      * the whole window - an empty picture only means the finger isn't there yet */
     if (e->poll_until_ms && start < e->poll_until_ms) {
         int restarted = 0;
+        /* 0.14.10: the first pictures catch a finger still resting from the waking touch; after
+         * that the reader's own finger detection watches (it catches a quick tap, which can fall
+         * between two pictures), with one picture each second in between for a resting finger */
+        int first_pictures = 2, picture_next = 1;
         for (;;) {
             long now = now_ms();
             long win = e->poll_until_ms - now, left = total_ms - (now - start);
             if (win > left) win = left;
             if (win <= 0 || e->cancel) { r = -2; break; }
-            r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win);
+            int by_picture = first_pictures > 0 || picture_next;
+            if (by_picture) {
+                if (first_pictures > 0) first_pictures--;
+                picture_next = 0;
+                r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size,
+                                           (int)(win < 300 ? win : 300));
+            } else {
+                picture_next = 1;
+                r = fp_capture_image_fdt(e->tls, &e->io, &e->st, img16, &size,
+                                         (int)(win < 1000 ? win : 1000));
+                if (r == 0 && fp_trace) fp_trace("touch-wake: a touch, by the reader's finger detection");
+                if (r == FP_CAPTURE_REJECTED) r = -2;   /* not a finger after all: keep looking */
+            }
             if (e->kept_sensor && !restarted && (r == FP_CAPTURE_NO_PICTURE || r == -1 || r == -3)) {
                 /* the sensor left unreset doesn't answer as it should: start over the normal
                  * way (reset and settings) and keep looking */
@@ -566,9 +582,9 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
                 if (rr == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
                 continue;
             }
-            if (r != -5)
-                break;
-            if (e->io.sleep_ms) e->io.sleep_ms(e->io.ctx, 100);   /* empty: look again */
+            if (r == -5 || r == -2)
+                continue;                       /* empty, or nothing yet: look again */
+            break;
         }
         if (r == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
         if (r == 0) {

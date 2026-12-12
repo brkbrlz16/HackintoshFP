@@ -43,6 +43,7 @@ system.preferences
 system.preferences.accounts
 system.preferences.datetime
 system.preferences.energysaver
+system.preferences.install
 system.preferences.network
 system.preferences.printing
 system.preferences.security

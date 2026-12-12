@@ -84,7 +84,7 @@ static time_t g_wake_at;     /* wake notification; 0 while asleep */
 #define SLEEPING() (g_sleeping && (!g_wake_at || time(NULL) - g_wake_at < 30))
 
 enum { OP_ENROLL = 1, OP_VERIFY, OP_IDENTIFY, OP_UNLOCK, OP_AUTHORIZE, OP_AUTOFILL, OP_WAKE,
-       OP_CALIBRATE };
+       OP_CALIBRATE, OP_WHICH };
 
 #define AUTH_TIMEOUT   20      /* admin dialogs: then the normal password dialog */
 #define AUTH_TRIES     3       /* wrong fingers allowed there */
@@ -661,6 +661,7 @@ static const char *op_name(int kind)
     case OP_AUTOFILL: return "autofill";
     case OP_WAKE: return "wake";
     case OP_CALIBRATE: return "calibrate";
+    case OP_WHICH: return "which-finger";
     default: return "op";
     }
 }
@@ -837,8 +838,9 @@ static void run_op(op *o)
      * under a second). Say so, so nobody touches the reader during it. */
     if (!g_engine.open && access(fp_base_path(), F_OK) != 0) {
         hfp_event ev = { .ev = HFP_EV_CALIBRATING, .message = "keep your finger off the reader" };
-        if (o->kind != OP_WAKE) ev_cb(o, &ev);
-        logf_("calibrating the reader (no saved calibration) - finger off, please");
+        if (o->kind != OP_WAKE && o->kind != OP_WHICH) ev_cb(o, &ev);
+        if (o->kind != OP_WHICH)
+            logf_("calibrating the reader (no saved calibration) - finger off, please");
     }
     if (o->kind == OP_CALIBRATE) {
         g_engine.press_quiet_ms = 5000;
@@ -889,7 +891,8 @@ static void run_op(op *o)
         int n = 0;
         uid_t users[64];
         int nu = 0;
-        if (o->kind == OP_VERIFY || o->kind == OP_UNLOCK || o->kind == OP_AUTOFILL) { users[0] = o->uid; nu = 1; }
+        if (o->kind == OP_VERIFY || o->kind == OP_UNLOCK || o->kind == OP_AUTOFILL ||
+            o->kind == OP_WHICH) { users[0] = o->uid; nu = 1; }
         else nu = hfp_store_users(users, 64);
         for (int u = 0; u < nu; u++) {
             if ((o->kind == OP_IDENTIFY || o->kind == OP_AUTHORIZE) &&
@@ -911,7 +914,37 @@ static void run_op(op *o)
                 }
             }
         }
-        if (n == 0) {
+        if (n == 0 && o->kind == OP_WHICH) {
+            reply_error(o->conn, o->req, HFP_ERR_NO_PRINTS, "no fingerprints enrolled");
+        } else if (o->kind == OP_WHICH) {
+            /* the pane, while open: which of this person's fingers is on the reader. Nothing is
+             * approved, learned or counted (no attempt, no policy change), and nothing logged -
+             * it runs in a loop for as long as the pane is open */
+            int match = -1, score = 0;
+            g_engine.press_quiet_ms = 30000;
+            r = hfp_engine_verify(&g_engine, cands, n, o->timeout, 1, NULL, NULL, NULL,
+                                  &match, &score);
+            if (r == 0 && match >= 0) {
+                hfp_cand *m = &cands[match];
+                char label[HFP_LABEL_MAX + 1] = "";
+                hfp_finger f[HFP_FINGERS_MAX];
+                int nf = hfp_store_list(m->uid, f, HFP_FINGERS_MAX);
+                for (int i = 0; i < nf; i++)
+                    if (f[i].id == m->id) snprintf(label, sizeof(label), "%s", f[i].label);
+                xpc_object_t rep = reply_new(o->req);
+                xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, true);
+                xpc_dictionary_set_int64(rep, HFP_KEY_ID, m->id);
+                xpc_dictionary_set_string(rep, HFP_KEY_LABEL, label);
+                reply_send(o->conn, rep);
+            } else if (r == HFP_E_NO_MATCH) {
+                xpc_object_t rep = reply_new(o->req);
+                xpc_dictionary_set_bool(rep, HFP_KEY_MATCHED, false);
+                reply_send(o->conn, rep);
+            } else {
+                reply_error(o->conn, o->req, engine_err_code(r), "%s",
+                            g_engine.err[0] ? g_engine.err : "no finger read");
+            }
+        } else if (n == 0) {
             reply_error(o->conn, o->req, HFP_ERR_NO_PRINTS,
                         o->kind == OP_AUTHORIZE ? "no administrator with fingers and a stored password"
                                                 : "no fingerprints enrolled");
@@ -2057,10 +2090,12 @@ static int preempt_wake(xpc_connection_t c, xpc_object_t req, const char *opn, i
     static const char *sensor_ops[] = { HFP_OP_ENROLL, HFP_OP_VERIFY, HFP_OP_IDENTIFY, HFP_OP_REPAIR,
                                         HFP_OP_UNLOCK, HFP_OP_AUTHORIZE, HFP_OP_AUTOFILL,
                                         HFP_OP_CALIBRATE, NULL };
-    if (!g_busy || g_busy->kind != OP_WAKE)
+    if (!g_busy || (g_busy->kind != OP_WAKE && g_busy->kind != OP_WHICH))
         return 0;
     int wants = 0;
     for (int i = 0; sensor_ops[i]; i++) wants |= !strcmp(opn, sensor_ops[i]);
+    if (g_busy->kind == OP_WHICH && !strcmp(opn, HFP_OP_WAKE))
+        wants = 1;                      /* the pane's finger check gives way to everything */
     if (!wants)
         return 0;
     if (depth > 20) {                   /* ~3 s and the wake wait still hasn't ended: give up */
@@ -2096,6 +2131,7 @@ static void handle_after_preempt(xpc_connection_t c, xpc_object_t req)
     else if (!strcmp(opn, HFP_OP_ENROLL))   do_sensor_op(c, req, OP_ENROLL);
     else if (!strcmp(opn, HFP_OP_VERIFY))   do_sensor_op(c, req, OP_VERIFY);
     else if (!strcmp(opn, HFP_OP_IDENTIFY)) do_sensor_op(c, req, OP_IDENTIFY);
+    else if (!strcmp(opn, HFP_OP_WHICH))    do_sensor_op(c, req, OP_WHICH);
     else if (!strcmp(opn, HFP_OP_DELETE))   do_delete(c, req);
     else if (!strcmp(opn, HFP_OP_RENAME))   do_rename(c, req);
     else if (!strcmp(opn, HFP_OP_PASSWORD)) do_password(c, req);
