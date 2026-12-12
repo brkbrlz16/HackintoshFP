@@ -66,6 +66,8 @@ typedef struct hfp_engine {
     uint16_t   good_otp_len;
     int        force_pair;    /* the next session start writes a fresh pairing key */
     int        skip_base_load; /* the next session start measures anew (recalibrate) */
+    int        keep_sensor_once; /* the next session start doesn't reset the sensor (touch-wake) */
+    int        kept_sensor;    /* this session started without resetting the sensor */
     int        no_picture;    /* the last session start got no empty-reader picture */
     long       pic_repair_ms; /* CLOCK_MONOTONIC ms of the last re-pair for missing pictures */
     volatile int cancel;

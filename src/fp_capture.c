@@ -154,6 +154,12 @@ static void otp_patch(uint8_t *cfg, const uint8_t *otp, uint16_t otp_len,
 int fp_sensor_config(fp_io *io, const uint8_t *otp, uint16_t otp_len,
                      uint16_t chipid, fp_sensor_state *st)
 {
+    return fp_sensor_config_ex(io, otp, otp_len, chipid, st, 1);
+}
+
+int fp_sensor_config_ex(fp_io *io, const uint8_t *otp, uint16_t otp_len,
+                        uint16_t chipid, fp_sensor_state *st, int send)
+{
     uint8_t cfg[224];
     uint8_t rsp[8], rr[8];
     uint16_t rl, rrl;
@@ -169,6 +175,8 @@ int fp_sensor_config(fp_io *io, const uint8_t *otp, uint16_t otp_len,
     }
     memcpy(cfg, cfg_type12, sizeof(cfg));
     otp_patch(cfg, otp, otp_len, chipid, st);
+    if (!send)
+        return 0;                 /* the sensor keeps what it has: only the state is set up */
 
     rrl = sizeof(rr);
     (void)fp_cmd_wait(io, FP_CMD_RESET_SENSOR, rst, 2, rr, &rrl, 1000);

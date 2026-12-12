@@ -1240,6 +1240,34 @@ static void test_engine(void)
       if (vr != 0) fprintf(stderr, "after-window verify -> %d\n", vr);
       CHECK(vr == 0 && !e.polled && e.poll_until_ms == 0 && e.recal_after_wake == 1); }
     CHECK(now_ms() - t0 >= 2800);
+
+    /* 0.14.9 experiment: after a touch-wake the session starts without resetting the sensor or
+     * sending it settings; the resting finger is found by picture */
+    hfp_engine_end(&e);
+    g_em.finger_resting = 1; g_em.rest_after_pics = 0;
+    g_em.ncmds = 0;
+    e.keep_sensor_once = 1;
+    e.poll_until_ms = hfp_engine_now_ms() + 3000;
+    { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);
+      CHECK(vr == 0 && match == 1 && e.polled && e.kept_sensor && !e.keep_sensor_once);
+      int resets = 0, cfgs = 0;
+      for (int i = 0; i < g_em.ncmds; i++) { resets += g_em.cmd_log[i] == 0xA2; cfgs += g_em.cmd_log[i] == 0x90; }
+      CHECK(resets == 0 && cfgs == 0); }
+    /* ...and if the unreset sensor sends no pictures, it starts over the usual way and goes on */
+    hfp_engine_end(&e);
+    g_em.no_pictures = 1; g_em.pictures_on_pair = 0;
+    g_em.ncmds = 0;
+    e.keep_sensor_once = 1;
+    e.poll_until_ms = hfp_engine_now_ms() + 6000;
+    e.pic_repair_ms = 0;
+    { long tq = now_ms();
+      /* the pictures come back once the sensor is reset: the mock answers again after 0xA2 */
+      g_em.pictures_on_reset = 1;
+      int vr = hfp_engine_verify(&e, c, 2, 10, 1, ev_count, fail_cb, NULL, &match, &score);
+      if (vr != 0) fprintf(stderr, "keep-sensor fallback verify -> %d (%s)\n", vr, e.err);
+      CHECK(vr == 0 && match == 1 && !e.kept_sensor && e.pic_repair_ms == 0 && now_ms() - tq < 8000); }
+    g_em.no_pictures = 0; g_em.pictures_on_reset = 0;
+    g_em.finger_resting = 0;
     /* after the window: the reader's own finger detection */
     e.poll_until_ms = 0;
     { int vr = hfp_engine_verify(&e, c, 2, 5, 1, ev_count, fail_cb, NULL, &match, &score);

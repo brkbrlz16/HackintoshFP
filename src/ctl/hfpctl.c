@@ -127,7 +127,7 @@ static void usage(void)
     fprintf(stderr,
         "usage: hfpctl [-u USER] status | list | enroll [NAME] [-n PRESSES] | verify [-t SEC]\n"
         "              | rename ID NAME | delete ID | password [set|check|clear] | repair\n"
-        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs|wake-touch|usb-suspend on|off\n"
+        "              | settings | set unlock|autofill|lock-message|sudo|admin-dialogs|wake-touch|usb-suspend|wake-keep-sensor on|off\n"
         "              | calibrate | doctor | debug [on|off] | pause | resume\n");
 }
 
@@ -249,7 +249,7 @@ int main(int argc, char **argv)
         const char *name = argv[argi];
         int sys = !strcmp(name, HFP_SET_LOCK_MESSAGE) || !strcmp(name, HFP_SET_SUDO) ||
                   !strcmp(name, HFP_SET_ADMIN) || !strcmp(name, HFP_SET_WAKE) ||
-                  !strcmp(name, HFP_SET_USB_SUSPEND);
+                  !strcmp(name, HFP_SET_USB_SUSPEND) || !strcmp(name, HFP_SET_WAKE_KEEP);
         if (!sys && strcmp(name, HFP_SET_UNLOCK) && strcmp(name, HFP_SET_AUTOFILL)) {
             usage();
             return 2;
@@ -342,6 +342,7 @@ int main(int argc, char **argv)
             { HFP_SET_LOCK_MESSAGE, "lock-screen message        " },
             { HFP_SET_WAKE,         "wake from sleep by touch   " },
             { HFP_SET_USB_SUSPEND,  "USB suspend while unused   " },
+            { HFP_SET_WAKE_KEEP,    "keep sensor on touch-wake  " },
         };
         for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
             printf("%s: %s\n", rows[i].label, xpc_dictionary_get_bool(r, rows[i].key) ? "on" : "off");

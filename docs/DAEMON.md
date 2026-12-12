@@ -268,6 +268,13 @@ reader (3% of its pixels or more) is matched anyway: a finger resting lightly
 after the wake can read as "empty" for seconds. The debug log gives each
 picture's difference.
 
+0.14.9 experiment: the session right after a touch-wake starts without resetting
+the sensor or sending it its settings (it keeps those from before the sleep). A
+reset with the finger resting on the sensor seems to make that finger invisible
+until it moves. If the unreset sensor doesn't answer, the session starts over
+the usual way, and once the 15 s are over it's reset as usual too. To go back
+to 0.14.8's way: `sudo hfpctl set wake-keep-sensor off`.
+
 After a touch woke the Mac, the service looks for the finger by taking pictures
 for 15 seconds - the whole time, even while the pictures still show an empty
 reader - so the finger that woke the Mac (or one put on a moment later) unlocks

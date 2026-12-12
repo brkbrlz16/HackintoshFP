@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.14.8"
+#define HFP_VERSION        "0.14.9"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hack-touchid"
@@ -190,6 +190,8 @@
 #define HFP_SET_ADMIN        "admin-dialogs"  /* system: the authorization plugin's rights */
 #define HFP_SET_WAKE         "wake-touch"     /* system: a touch wakes the Mac from sleep */
 #define HFP_SET_USB_SUSPEND  "usb-suspend"    /* system (default on): suspend the reader while unused */
+#define HFP_SET_WAKE_KEEP    "wake-keep-sensor" /* system (default on, 0.14.9 experiment): after a
+                                               * touch-wake, don't reset the sensor first */
 
 /* errors */
 #define HFP_ERR_BAD_REQUEST       "bad-request"

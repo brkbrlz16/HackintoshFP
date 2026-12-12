@@ -99,6 +99,7 @@ static void handle(mock_dev *m, const uint8_t *f)
         break;
     case 0xA2: {
         uint8_t ok = 0;
+        if (m->pictures_on_reset) m->no_pictures = 0;
         push_frame(m, 0xA2, &ok, 1);
         break;
     }

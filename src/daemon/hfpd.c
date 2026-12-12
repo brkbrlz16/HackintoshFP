@@ -1502,6 +1502,8 @@ static void do_settings_get(xpc_connection_t c, xpc_object_t req)
     xpc_dictionary_set_bool(r, HFP_SET_WAKE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_USB_SUSPEND,
                             usb_suspend_on() != 0);
+    xpc_dictionary_set_bool(r, HFP_SET_WAKE_KEEP,
+                            hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE_KEEP, 1) != 0);
     xpc_dictionary_set_bool(r, HFP_KEY_PW_STORED, hfp_secret_exists(name) != 0);
     xpc_dictionary_set_bool(r, HFP_KEY_IS_ADMIN, user_is_admin(uid) != 0);
     xpc_dictionary_set_int64(r, HFP_KEY_FINGER_COUNT, nf > 0 ? nf : 0);
@@ -1587,8 +1589,8 @@ static void do_settings_set(xpc_connection_t c, xpc_object_t req)
     /* system-wide switches: an administrator, with their password (root needs neither) */
     int is_lm = !strcmp(key, HFP_SET_LOCK_MESSAGE), is_sudo = !strcmp(key, HFP_SET_SUDO),
         is_admin = !strcmp(key, HFP_SET_ADMIN), is_wake = !strcmp(key, HFP_SET_WAKE),
-        is_susp = !strcmp(key, HFP_SET_USB_SUSPEND);
-    if (!is_lm && !is_sudo && !is_admin && !is_wake && !is_susp) {
+        is_susp = !strcmp(key, HFP_SET_USB_SUSPEND), is_keep = !strcmp(key, HFP_SET_WAKE_KEEP);
+    if (!is_lm && !is_sudo && !is_admin && !is_wake && !is_susp && !is_keep) {
         reply_error(c, req, HFP_ERR_BAD_REQUEST, "unknown setting '%s'", key);
         return;
     }
@@ -1600,12 +1602,13 @@ static void do_settings_set(xpc_connection_t c, xpc_object_t req)
         if (check_password_req(c, req, uid, name, key) != 0)
             return;
     }
-    if (is_wake || is_susp) {
+    if (is_wake || is_susp || is_keep) {
         if (hfp_settings_set(HFP_SETTINGS_FILE, key, on ? "1" : "0") != 0) {
             reply_error(c, req, HFP_ERR_STORAGE, "could not save the setting");
             return;
         }
-        logf_("%s %s (by %s)", is_wake ? "wake by touch" : "USB suspend", on ? "on" : "off", name);
+        logf_("%s %s (by %s)", is_wake ? "wake by touch" : is_susp ? "USB suspend" :
+              "keeping the sensor on touch-wake", on ? "on" : "off", name);
         if (is_susp)
             dispatch_async(q_sensor, ^{
                 hfp_usbidle_set(on);                   /* off: let go - it stays powered */
@@ -2319,6 +2322,11 @@ static void on_power(int waking)
          * finger by taking pictures - which also lets the finger that woke the Mac unlock it. */
         if (armed && r == 0) {
             g_engine.poll_until_ms = hfp_engine_now_ms() + 15000;
+            /* 0.14.9 experiment: start that session without resetting the sensor - a reset with
+             * the finger resting on it seems to make the finger invisible until it moves.
+             * "sudo hfpctl set wake-keep-sensor off" goes back to 0.14.8's way. */
+            g_engine.keep_sensor_once =
+                hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_WAKE_KEEP, 1) != 0;
         }
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);

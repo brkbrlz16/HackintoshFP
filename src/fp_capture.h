@@ -78,6 +78,12 @@ int fp_capture_press(fp_tls *tls, fp_io *io, fp_sensor_state *st,
  * reader stays silent for another quiet_ms right after measuring the empty reader again - so
  * the caller can reset the reader completely (hfpd does that once per operation). */
 #define FP_CAPTURE_STILL_QUIET (-6)
+
+/* fp_sensor_config, with send = 0: only sets up *st from the factory data, sending nothing - the
+ * sensor keeps its reset state and settings (0.14.9 experiment, after a touch-wake: a reset with
+ * a finger resting on the sensor seems to make that finger invisible until it moves). */
+int fp_sensor_config_ex(fp_io *io, const uint8_t *otp, uint16_t otp_len,
+                        uint16_t chipid, fp_sensor_state *st, int send);
 /* The table in use was measured with a finger on the reader (the reader reads far above it, or
  * touch-wake pictures keep coming back brighter than the "empty" one): measure again. */
 #define FP_CAPTURE_BAD_TABLE   (-7)

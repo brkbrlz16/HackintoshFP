@@ -276,7 +276,11 @@ static void read_identity(hfp_engine *e)
     else if (e->have_good) { memcpy(e->otp, e->good_otp, e->good_otp_len); e->otp_len = e->good_otp_len; }
     else e->otp_len = 0;
     e->chipid = e->have_good ? e->good_chipid : 0;
-    fp_sensor_config(&e->io, e->otp, e->otp_len, e->chipid, &e->st);
+    e->kept_sensor = e->keep_sensor_once && e->have_good;
+    e->keep_sensor_once = 0;
+    fp_sensor_config_ex(&e->io, e->otp, e->otp_len, e->chipid, &e->st, !e->kept_sensor);
+    if (e->kept_sensor && fp_trace)
+        fp_trace("session: touch-wake - the sensor is left as it was (no reset, no settings)");
     for (; tries_c < 3 && !chip; tries_c++) {
         uint8_t q[5] = { 0, 0, 0, 4, 0 }, rsp[16];
         uint16_t rl = sizeof(rsp);
@@ -486,6 +490,15 @@ static void emit(hfp_event_fn fn, void *ctx, const char *ev, int stage, int stag
 
 #define E_NO_PICTURE (-1000)        /* internal: the reader sends no pictures */
 
+/* A new session the usual way (sensor reset and settings) - after a touch-wake session that left
+ * the sensor as it was. HFP_E_* */
+static int reset_session(hfp_engine *e)
+{
+    hfp_engine_end(e);
+    e->keep_sensor_once = 0;
+    return hfp_engine_begin(e);
+}
+
 /* Start over: close the session and open a new one (sensor reset, settings sent again, new TLS
  * session), then measure the empty reader from scratch - not seeded with the old table, as on
  * the very first run. The saved calibration is replaced only once a finger proves the new one. */
@@ -525,12 +538,23 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
     /* right after a touch woke the Mac: look by taking pictures first (see poll_until_ms), for
      * the whole window - an empty picture only means the finger isn't there yet */
     if (e->poll_until_ms && start < e->poll_until_ms) {
+        int restarted = 0;
         for (;;) {
             long now = now_ms();
             long win = e->poll_until_ms - now, left = total_ms - (now - start);
             if (win > left) win = left;
             if (win <= 0 || e->cancel) { r = -2; break; }
             r = fp_capture_poll_finger(e->tls, &e->io, &e->st, img16, &size, (int)win);
+            if (e->kept_sensor && !restarted && (r == FP_CAPTURE_NO_PICTURE || r == -1 || r == -3)) {
+                /* the sensor left unreset doesn't answer as it should: start over the normal
+                 * way (reset and settings) and keep looking */
+                restarted = 1;
+                if (fp_trace) fp_trace("touch-wake: the unreset sensor didn't answer (%d) - "
+                                       "starting over with a reset", r);
+                int rr = reset_session(e);
+                if (rr) return rr;
+                continue;
+            }
             if (r == FP_CAPTURE_BAD_TABLE) {
                 /* the "empty" picture had a finger on it: measure again (it waits for a lift)
                  * and keep looking */
@@ -550,6 +574,12 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
         if (r == 0) {
             e->polled = 1;
         } else if (r == -5 || r == -2) {
+            if (e->kept_sensor && !e->cancel) {
+                /* the window is over: from here on, the usual reset sensor */
+                if (fp_trace) fp_trace("touch-wake window over - resetting the sensor as usual");
+                int rr = reset_session(e);
+                if (rr) return rr;
+            }
             /* the window is over: measure the empty reader again now - after a touch-wake its
              * finger detection keeps using the old measurement and can stay silent until it's
              * redone (it waits while a finger is still on the reader) */
