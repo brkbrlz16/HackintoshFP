@@ -1416,7 +1416,19 @@ static void test_lift_reading(void)
     CHECK(memcmp(st.down_base, before, 12) == 0 && !st.base_dirty);
     mock_push_fdt_raw(&m, 0x200, 0x0148);
     CHECK(fp_fdt_wait_finger_up(NULL, &io, &st, 1000) == 0);
-    CHECK(memcmp(st.down_base, before, 12) != 0 && st.base_dirty);
+    CHECK(memcmp(st.down_base, before, 12) != 0);              /* followed in the session */
+    /* 0.14.14: ...but never saved - the file keeps the measured table */
+    CHECK(!st.base_dirty && st.meas_valid && memcmp(st.meas_base, before, 12) == 0);
+    {
+        static uint8_t out[FP_BASE_FILE_BYTES];
+        st.img_base_valid = 1;
+        uint8_t otp[4] = { 1, 2, 3, 4 };
+        CHECK(fp_base_serialize(&st, 0x2504, otp, 4, out, sizeof(out)) == FP_BASE_FILE_BYTES);
+        CHECK(memcmp(out + 20, before, 12) == 0);
+        fp_sensor_state back; memset(&back, 0, sizeof(back));
+        CHECK(fp_base_parse(out, sizeof(out), 0x2504, otp, 4, &back) == 0);
+        CHECK(back.meas_valid && memcmp(back.meas_base, before, 12) == 0);
+    }
     /* no table yet: nothing to compare with, nothing learned from a lift */
     fp_sensor_state empty; memset(&empty, 0, sizeof(empty));
     CHECK(!fp_fdt_lift_reading_ok(&empty, raw));
@@ -1446,6 +1458,18 @@ static void test_tables(void)
     uint8_t img16[FP_IMG16_BYTES]; uint16_t sz = 0;
     m.odd_on_arm = 1;
     CHECK(fp_capture_image_fdt(NULL, &io, &st, img16, &sz, 1500) == FP_CAPTURE_BAD_TABLE);
+    /* 0.14.14: one zone alone far below the empty reader (seen: 126 vs 174) is spotted too... */
+    memcpy(st.down_base, good, 12);
+    st.down_base[2 * 4 + 1] = 120;                            /* empty reads 160 there */
+    CHECK(fp_capture_image_fdt(NULL, &io, &st, img16, &sz, 1500) == FP_CAPTURE_BAD_TABLE);
+    /* ...but not in the touch-wake window */
+    st.wake_window = 1;
+    CHECK(fp_capture_image_fdt(NULL, &io, &st, img16, &sz, 1500) != FP_CAPTURE_BAD_TABLE);
+    st.wake_window = 0;
+    /* ordinary noise in one zone is no reason */
+    st.down_base[2 * 4 + 1] = 150;
+    CHECK(fp_capture_image_fdt(NULL, &io, &st, img16, &sz, 1500) != FP_CAPTURE_BAD_TABLE);
+    memcpy(st.down_base, good, 12);
     m.odd_on_arm = 0;
     /* a finger is felt but the picture never comes: asked again, then "no pictures" */
     st.img_base_valid = 0;

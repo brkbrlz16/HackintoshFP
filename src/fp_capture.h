@@ -24,6 +24,12 @@ typedef struct fp_sensor_state {
     int      img_base_valid;          /* no-finger image captured */
     int      base_proven;             /* a real finger was detected against it */
     int      base_dirty;              /* changed since loaded/saved: save it */
+    /* The table as last measured on the empty reader (or loaded from the file). Only this one
+     * is saved: what's re-learned after a lift is used in the session but never written, so a
+     * finger edge still on the reader at a lift can't creep into the calibration over days. */
+    uint8_t  meas_base[12];
+    int      meas_valid;
+    int      wake_window;             /* touch-wake window: skip the one-zone stale check */
 } fp_sensor_state;
 
 /* Patch the 224-byte ChicagoHS config table with the reader's factory OTP

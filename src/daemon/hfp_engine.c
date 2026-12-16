@@ -320,6 +320,7 @@ static void read_identity(hfp_engine *e)
 
 static int begin_once(hfp_engine *e)
 {
+    e->st.wake_window = 0;
     static const uint8_t ds[2] = { 1, 2 }, z2[2] = { 0, 0 };
     if (e->open)
         return 0;
@@ -438,7 +439,7 @@ int hfp_engine_begin(hfp_engine *e)
 static void save_base(hfp_engine *e)
 {
     if (e->st.base_proven && e->st.base_valid)
-        fp_fdt_set_reference(e->st.down_base);   /* a finger registered against it: right */
+        fp_fdt_set_reference(e->st.meas_valid ? e->st.meas_base : e->st.down_base);   /* proven */
     if (e->st.base_proven && e->st.base_dirty && e->otp_ok &&
         fp_base_save(&e->st, e->chipid, e->otp, e->otp_len) == 0) {
         e->st.base_dirty = 0;
@@ -535,6 +536,7 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
     long start = now_ms();
     int r = -2;
     e->polled = 0;
+    e->st.wake_window = 0;
     /* right after a touch woke the Mac: look by taking pictures first (see poll_until_ms), for
      * the whole window - an empty picture only means the finger isn't there yet */
     if (e->poll_until_ms && start < e->poll_until_ms) {
@@ -543,6 +545,7 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
          * that the reader's own finger detection watches (it catches a quick tap, which can fall
          * between two pictures), with one picture each second in between for a resting finger */
         int first_pictures = 2, picture_next = 1;
+        e->st.wake_window = 1;
         for (;;) {
             long now = now_ms();
             long win = e->poll_until_ms - now, left = total_ms - (now - start);
@@ -586,6 +589,7 @@ static int capture_once(hfp_engine *e, uint8_t *gray8, int total_ms, hfp_event_f
                 continue;                       /* empty, or nothing yet: look again */
             break;
         }
+        e->st.wake_window = 0;
         if (r == FP_CAPTURE_NO_PICTURE) return E_NO_PICTURE;
         if (r == 0) {
             e->polled = 1;

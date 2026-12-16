@@ -37,7 +37,7 @@ int fp_base_serialize(const fp_sensor_state *st, uint16_t chipid,
     put32(out, MAGIC); put32(out + 4, 1);
     out[8] = (uint8_t)chipid; out[9] = (uint8_t)(chipid >> 8); out[10] = out[11] = 0;
     put32(out + 12, (uint32_t)f); put32(out + 16, (uint32_t)(f >> 32));
-    memcpy(out + 20, st->down_base, 12);
+    memcpy(out + 20, st->meas_valid ? st->meas_base : st->down_base, 12);
     memcpy(out + 32, st->img_base, FP_IMG16_BYTES);
     return FP_BASE_FILE_BYTES;
 }
@@ -52,6 +52,8 @@ int fp_base_parse(const uint8_t *buf, size_t len, uint16_t chipid,
     if (c != chipid || get32(buf + 12) != (uint32_t)f || get32(buf + 16) != (uint32_t)(f >> 32))
         return -2;
     memcpy(st->down_base, buf + 20, 12);
+    memcpy(st->meas_base, buf + 20, 12);
+    st->meas_valid = 1;
     memcpy(st->img_base, buf + 32, FP_IMG16_BYTES);
     st->base_valid = 1;
     st->img_base_valid = 1;
@@ -127,6 +129,8 @@ int fp_base_load_any(fp_sensor_state *st)
     if (n != FP_BASE_FILE_BYTES || get32(buf) != MAGIC || get32(buf + 4) != 1)
         return -1;
     memcpy(st->down_base, buf + 20, 12);
+    memcpy(st->meas_base, buf + 20, 12);
+    st->meas_valid = 1;
     memcpy(st->img_base, buf + 32, FP_IMG16_BYTES);
     st->base_valid = 1;
     st->img_base_valid = 1;

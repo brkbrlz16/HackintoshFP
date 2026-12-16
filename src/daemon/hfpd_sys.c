@@ -220,6 +220,64 @@ int hfp_usb_power_state(void)
     return state;
 }
 
+static void put(char *out, size_t cap, size_t *n, const char *fmt, const char *a, int num)
+{
+    if (*n >= cap - 1)
+        return;
+    int w = num >= 0 ? snprintf(out + *n, cap - *n, fmt, a, num) : snprintf(out + *n, cap - *n, fmt, a);
+    if (w > 0)
+        *n = *n + (size_t)w < cap ? *n + (size_t)w : cap - 1;
+}
+
+int hfp_usb_clients(char *out, size_t cap)
+{
+    if (!out || cap < 2)
+        return -1;
+    out[0] = 0;
+    io_service_t dev = find_reader();
+    if (!dev) {
+        snprintf(out, cap, "the reader isn't there");
+        return -1;
+    }
+    size_t n = 0;
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IORegistryEntryGetChildIterator(dev, kIOServicePlane, &it) == KERN_SUCCESS) {
+        io_object_t c;
+        while ((c = IOIteratorNext(it))) {
+            io_name_t cls = "";
+            IOObjectGetClass(c, cls);
+            int num = -1;
+            CFTypeRef v = IORegistryEntryCreateCFProperty(c, CFSTR("bInterfaceNumber"), NULL, 0);
+            if (v && CFGetTypeID(v) == CFNumberGetTypeID())
+                CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &num);
+            if (v)
+                CFRelease(v);
+            put(out, cap, &n, n ? "; %s" : "%s", cls, -1);
+            if (num >= 0)
+                put(out, cap, &n, "%s#%d", "", num);
+            io_iterator_t it2 = IO_OBJECT_NULL;
+            if (IORegistryEntryGetChildIterator(c, kIOServicePlane, &it2) == KERN_SUCCESS) {
+                io_object_t g;
+                int first = 1;
+                while ((g = IOIteratorNext(it2))) {
+                    io_name_t gc = "";
+                    IOObjectGetClass(g, gc);
+                    put(out, cap, &n, first ? " > %s" : ", %s", gc, -1);
+                    first = 0;
+                    IOObjectRelease(g);
+                }
+                IOObjectRelease(it2);
+            }
+            IOObjectRelease(c);
+        }
+        IOObjectRelease(it);
+    }
+    IOObjectRelease(dev);
+    if (!n)
+        snprintf(out, cap, "nothing");
+    return 0;
+}
+
 uint64_t hfp_usb_device_id(void)
 {
     io_service_t dev = find_reader();

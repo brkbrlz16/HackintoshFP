@@ -565,6 +565,7 @@ static int require_password(xpc_connection_t c, xpc_object_t req, uid_t uid, con
 
 static int usage_last_hour(void);
 static int suspended_last_hour(void);
+static int g_awake_idle;        /* seconds the reader has stayed powered while released */
 static volatile int g_trace;           /* "sudo hfpctl debug on": the detailed reader log */
 
 /* USB suspend (default on): macOS's own idle suspend (hfp_usbidle). hfpd holds interface 0 of
@@ -2053,7 +2054,12 @@ static void do_doctor(xpc_connection_t c, xpc_object_t req)
                   ps < 0 ? "unknown" : ps >= 2 ? "on" : ps == 1 ? "low power (suspended)" : "off");
         char why[160];
         int hs = hfp_usbidle_state(why, sizeof(why));
-        if (usb_suspend_on() && hs == 2)
+        if (usb_suspend_on() && hs == 2 && g_awake_idle >= 120)
+            check_add(arr, "USB suspend", "warn", NULL,
+                      "on, but the reader has stayed powered for %d min while idle - something "
+                      "else keeps it awake (hfpd.log says what's attached); a sleep usually "
+                      "clears it", g_awake_idle / 60);
+        else if (usb_suspend_on() && hs == 2)
             check_add(arr, "USB suspend", "info", NULL,
                       "on: suspended %d min (%d%%) of the last hour - by macOS, about 7 s after "
                       "each use", susp / 60, susp * 100 / 3600);
@@ -2177,18 +2183,47 @@ static void peer_gone(xpc_connection_t c)
 /* How long the reader was open, and how long it was suspended: seconds per minute for the last
  * hour (main queue, 1 Hz). */
 static unsigned short g_usage[60], g_susp[60];
-static int g_usage_min = -1;
+static long g_stamp[60];        /* which minute (time/60) each slot holds: slots not revisited
+                                 * since a sleep are older than an hour and don't count */
 
 static void usage_tick(void)
 {
     static unsigned n;
-    int m = (int)((time(NULL) / 60) % 60);
-    if (m != g_usage_min) { g_usage[m] = 0; g_susp[m] = 0; g_usage_min = m; }
+    long nm = time(NULL) / 60;
+    int m = (int)(nm % 60);
+    if (g_stamp[m] != nm) { g_usage[m] = 0; g_susp[m] = 0; g_stamp[m] = nm; }
     if (g_engine.open && g_usage[m] < 60) g_usage[m]++;
+    if (g_engine.open || g_busy || g_sleeping)
+        g_awake_idle = 0;
     /* the reader's real power state, every 5 s (an IORegistry lookup) */
     if (++n % 5 == 0 && !g_engine.open) {
         int ps = hfp_usb_power_state();
         if (ps >= 0 && ps < 2) g_susp[m] = (unsigned short)(g_susp[m] + 5 > 60 ? 60 : g_susp[m] + 5);
+        /* Watchdog: released and held with an idle timeout, yet still powered - something else
+         * keeps it awake (seen once, after a wake where a macOS driver had taken interface 1).
+         * After 2 minutes: say what's attached to it, and take the hold again. */
+        if (ps >= 2 && !g_busy && !g_sleeping && usb_suspend_on() &&
+            hfp_usbidle_state(NULL, 0) == 2)
+            g_awake_idle += 5;
+        else
+            g_awake_idle = 0;
+        if (g_awake_idle == 120) {
+            static time_t last_said;
+            time_t t = time(NULL);
+            if (t - last_said >= 30 * 60) {
+                last_said = t;
+                char who[512];
+                hfp_usb_clients(who, sizeof(who));
+                logf_("USB suspend: the reader has stayed powered for 2 min while idle - attached: "
+                      "%s - taking the hold again", who);
+            }
+            dispatch_async(q_sensor, ^{
+                if (!g_engine.open && !g_busy) {
+                    hfp_usbidle_set(0);
+                    hfp_usbidle_set(1);
+                }
+            });
+        }
         /* Not holding the reader although the switch is on (it came back as a new device and
          * nothing has used it since, or taking it failed): try again, every 30 s */
         if (n % 30 == 0 && !g_busy && !g_sleeping && usb_suspend_on() &&
@@ -2202,14 +2237,18 @@ static void usage_tick(void)
 static int usage_last_hour(void)
 {
     int t = 0;
-    for (int i = 0; i < 60; i++) t += g_usage[i];
+    long nm = time(NULL) / 60;
+    for (int i = 0; i < 60; i++)
+        if (nm - g_stamp[i] < 60) t += g_usage[i];
     return t;
 }
 
 static int suspended_last_hour(void)
 {
     int t = 0;
-    for (int i = 0; i < 60; i++) t += g_susp[i];
+    long nm = time(NULL) / 60;
+    for (int i = 0; i < 60; i++)
+        if (nm - g_stamp[i] < 60) t += g_susp[i];
     return t;
 }
 

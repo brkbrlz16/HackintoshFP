@@ -42,6 +42,10 @@ int     hfp_usb_power_state(void);
  * on every wake), or 0. */
 uint64_t hfp_usb_device_id(void);
 
+/* What's attached to the reader, for the log: each interface (#number) and the drivers and
+ * user clients on it, e.g. "IOUSBHostInterface#0 > AppleUSBHostInterfaceUserClient; ...". */
+int     hfp_usb_clients(char *out, size_t cap);
+
 /* Suspend / resume the reader's USB device by hand. Since 0.14.3 only used once at startup, to
  * wake a reader an older hfpd left suspended (macOS's idle suspend does the rest: hfp_usbidle).
  * 0 ok; < 0 an IOKit error. */

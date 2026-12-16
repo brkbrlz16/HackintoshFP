@@ -241,7 +241,12 @@ levels (from the last calibration a finger proved): one taken with a finger on
 the reader reads far below them, and is refused - the service waits for the lift
 and measures again. If a table taken with a finger on slipped through anyway
 (the reader then reads far above it, or touch-wake pictures keep coming back
-"brighter than the empty reader"), it's measured again at once. The reader's
+"brighter than the empty reader"), it's measured again at once - since 0.14.14 also
+when just one of the reader's six zones reads far above it (outside the touch-wake
+window). The reading taken when a finger lifts still follows small drift during a
+session, but since 0.14.14 it is never saved: the saved calibration only changes
+when the empty reader is properly measured, so a finger edge still on the reader
+at a lift can't creep into it over days. The reader's
 chip ID and factory data, which the saved calibration is filed under, are read
 with retries and remembered in `reader-id` (next to the pairing key): the chip
 ID read fails often - after a restart, in every session - and the remembered

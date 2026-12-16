@@ -279,10 +279,16 @@ static int far_above_table(const fp_sensor_state *st, const uint8_t raw[12])
 {
     if (!st->base_valid)
         return 0;
-    int high = 0;
-    for (int i = 0; i < 6; i++)
-        high += raw_val(raw, i) * 100 > tbl_val(st->down_base, i) * 125;
-    return high >= 4;
+    int high = 0, zone = 0;
+    for (int i = 0; i < 6; i++) {
+        int r = raw_val(raw, i), t = tbl_val(st->down_base, i);
+        high += r * 100 > t * 125;
+        /* one zone far above: the table is stale there, and a finger on that zone can't
+         * register (seen: 126 in the table, 174 on the empty reader). Not right after a
+         * touch-wake, where the reader's readings aren't settled yet. */
+        zone += !st->wake_window && r * 100 > t * 125 && r - t > 30;
+    }
+    return high >= 4 || zone >= 1;
 }
 
 static int acc_take(struct acc *a, uint8_t *out, uint16_t *outlen, uint16_t cap)
@@ -578,7 +584,12 @@ int fp_fdt_sample_base(fp_tls *tls, fp_io *io, fp_sensor_state *st)
                           "a finger is on it", fp_fdt_text(g_ref, 1, t, sizeof(t)));
                     return -2;
                 }
-                if (fdt_learn_down(st, &pl[3 + 4]) == 0) { st->base_valid = 1; return 0; }
+                if (fdt_learn_down(st, &pl[3 + 4]) == 0) {
+                    st->base_valid = 1;
+                    memcpy(st->meas_base, st->down_base, 12);   /* a real measurement */
+                    st->meas_valid = 1;
+                    return 0;
+                }
                 TRACE("empty-reader sample: readings out of range - not used");
                 break;
             }
@@ -691,8 +702,8 @@ int fp_capture_image_fdt(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             if (plen >= 3 + 16) {
                 uint16_t tf = (uint16_t)(pl[3 + 2] | (pl[3 + 3] << 8));
                 if (irq == 2)      fdt_learn_up(st, &pl[3 + 4], tf);
-                else if (irq == 0x200 && fdt_learn_lift(st, &pl[3 + 4]) == 0)
-                    st->base_dirty = 1;    /* re-learned right after a lift: clean */
+                else if (irq == 0x200)
+                    fdt_learn_lift(st, &pl[3 + 4]);   /* this session only - never saved */
             }
             if (irq == 2 && !img_req) {       /* finger down: ask for the image */
                 uint8_t im[2] = { 1, 0 };
@@ -766,6 +777,8 @@ int fp_fdt_recalibrate(fp_tls *tls, fp_io *io, fp_sensor_state *st,
             /* a finger stayed on throughout: watch with the reader's known empty levels rather
              * than an empty table (which would never report a touch) */
             memcpy(st->down_base, g_ref, 12);
+            memcpy(st->meas_base, g_ref, 12);
+            st->meas_valid = 1;
             st->base_valid = 1;
             char t[64];
             TRACE("using the reader's known empty levels instead (table %s)",
@@ -904,8 +917,8 @@ int fp_fdt_wait_finger_up(fp_tls *tls, fp_io *io, fp_sensor_state *st, int tmo_m
         int irq = fdt_irq_status(pl, plen);
         if (irq < 0)
             continue;              /* stray image/ack frame: ignore */
-        if (plen >= 3 + 16 && irq == 0x200 && fdt_learn_lift(st, &pl[3 + 4]) == 0)
-            st->base_dirty = 1;    /* fresh no-finger reading, taken right after a lift */
+        if (plen >= 3 + 16 && irq == 0x200)
+            fdt_learn_lift(st, &pl[3 + 4]);   /* follows drift in this session; never saved */
         if (irq == 0x200)
             return 0;              /* finger lifted */
     }
