@@ -109,7 +109,7 @@ sudo hfpctl set lock-message on     # or the switch in the Fingerprint & Passwor
 Uses macOS's own **Show message when locked** text to say what the reader will
 do, following Touch ID's rules:
 
-- 🫆 Touch the fingerprint reader to unlock
+- 🫆 Touch the fingerprint sensor to unlock (before 0.14.15: "reader")
 - 🫆 Your password is required to turn on fingerprint unlock (when the screen
   locks after 48 hours without the password, or after logging out)
 

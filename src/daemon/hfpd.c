@@ -289,7 +289,8 @@ static void check_stored_password_later(uid_t uid, const char *why)
 
 /* ------------------------------------------------------------ lock-screen message */
 
-#define LM_NORMAL "\xF0\x9F\xAB\x86 Touch the fingerprint reader to unlock"
+#define LM_NORMAL "\xF0\x9F\xAB\x86 Touch the fingerprint sensor to unlock"
+#define LM_NORMAL_OLD "\xF0\x9F\xAB\x86 Touch the fingerprint reader to unlock"   /* up to 0.14.14 */
 #define LM_PASSWORD "\xF0\x9F\xAB\x86 Your password is required to turn on fingerprint unlock"
 #define LM_MISS_OLD "\xF0\x9F\xAB\x86 Not recognised. Try again."   /* 0.13: recognised, never written */
 
@@ -297,7 +298,8 @@ static char   g_lm_last[256];    /* main queue: what we last wrote ("" = none of
 
 static int lm_ours(const char *t)
 {
-    return !strcmp(t, LM_NORMAL) || !strcmp(t, LM_PASSWORD) || !strcmp(t, LM_MISS_OLD);
+    return !strcmp(t, LM_NORMAL) || !strcmp(t, LM_NORMAL_OLD) || !strcmp(t, LM_PASSWORD) ||
+           !strcmp(t, LM_MISS_OLD);
 }
 
 /* The person's own message from before we took over (NULL when there was none). */
@@ -326,14 +328,20 @@ static void lm_write(const char *text)
         return;
     snprintf(last_text, sizeof(last_text), "%s", text ? text : "");
     last_at = time(NULL);
+    /* A failed write is only reported when the retry 30 s later fails too: while macOS shuts
+     * down or logs out it refuses the write, and nothing is wrong (startup writes it again). */
+    static int failed;
     if (hfp_lw_text_set(text) == 0) {
         snprintf(g_lm_last, sizeof(g_lm_last), "%s", text ? text : "");
         char check[256] = "";
         int back = hfp_lw_text_get(check, sizeof(check));
         logf_("lock-screen message: %s%s%s", text ? "\"" : "(none)", text ? text : "", text ? "\"" : "");
-        if (text && (back != 0 || strcmp(check, text)))
-            logf_("lock-screen message: written, but reading it back gives \"%s\"", back == 0 ? check : "(nothing)");
-    } else {
+        if (text && (back != 0 || strcmp(check, text))) {
+            if (failed++)
+                logf_("lock-screen message: written, but reading it back gives \"%s\"", back == 0 ? check : "(nothing)");
+        } else
+            failed = 0;
+    } else if (failed++) {
         logf_("could not set the lock-screen message");
     }
 }
@@ -343,7 +351,7 @@ static int pw_outdated(uid_t uid);
 /* Keep the message in step with Touch ID's rules. Main queue, every second.
  * macOS reads the message once, as the screen locks, and never redraws it while locked. So it's
  * only changed while the screen is unlocked, to what will be true when it next locks:
- *   - "Touch the fingerprint reader to unlock" when a finger can unlock;
+ *   - "Touch the fingerprint sensor to unlock" when a finger can unlock;
  *   - "Your password is required..." when it's switched on but Touch ID's rules want the
  *     password (48 hours, a logout);
  *   - the person's own message (or none) when fingerprint unlock can't be used at all, and at
@@ -1503,7 +1511,7 @@ static void do_authorize(xpc_connection_t c, xpc_object_t req)
         if (l > 4 && !strcmp(app + l - 4, ".app")) app[l - 4] = 0;
     }
     char msg[700];
-    snprintf(msg, sizeof(msg), "Touch the fingerprint reader to approve.\n\n%s%s%s\n\nOr choose Use Password.",
+    snprintf(msg, sizeof(msg), "Touch the fingerprint sensor to approve.\n\n%s%s%s\n\nOr choose Use Password.",
              app, app[0] ? " - " : "", right && *right ? right : "administrator access");
     unsigned gen = g_op_gen + 1;               /* start_op gives the op this number */
     /* the GUI's panel, when the person at the screen runs it (fast user switching: the last

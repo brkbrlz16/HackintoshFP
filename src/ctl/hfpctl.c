@@ -51,14 +51,14 @@ static void on_event(xpc_object_t ev)
             stage = g_stage; stages = g_stages;
         }
         if (stages && round == 2 && g_last_stage < 0) {
-            printf("\nAdjust your grip: now rest the edges of your fingertip on the reader\n"
+            printf("\nAdjust your grip: now rest the edges of your fingertip on the sensor\n"
                    "(left side, right side, tip).\n");
             g_last_stage = 0;
         }
         if (stages)
             printf("  place your finger (%lld/%lld)...\n", (long long)stage + 1, (long long)stages);
         else
-            printf("Touch the fingerprint reader...\n");
+            printf("Touch the fingerprint sensor...\n");
     } else if (!strcmp(e, HFP_EV_LIFT)) {
         printf("  %s\n", msg ? msg : "lift your finger");
     } else if (!strcmp(e, HFP_EV_PROGRESS)) {
@@ -277,9 +277,9 @@ int main(int argc, char **argv)
     dispatch_resume(sig);
 
     if (!strcmp(cmd, "calibrate"))
-        printf("Recalibrating the reader. Keep your finger OFF the reader until it asks for a touch.\n");
+        printf("Recalibrating the reader. Keep your finger OFF the sensor until it asks for a touch.\n");
     if (!strcmp(cmd, "enroll"))
-        printf("Enrolling - rest your finger on the reader, lift, and move it a little each time.\n");
+        printf("Enrolling - rest your finger on the sensor, lift, and move it a little each time.\n");
     xpc_object_t r = call(m);
     xpc_release(m);
     if (!r) {
