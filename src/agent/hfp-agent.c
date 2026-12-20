@@ -900,7 +900,11 @@ start_autofill (AXUIElementRef field, pid_t pid, const char *pname)
 
             if (copy)
               {
-                if (field_still_focused (f, fp))
+                /* the panel just closed: give the field up to a second to report focus again */
+                int ok = 0;
+                for (int i = 0; i < 10 && !(ok = field_still_focused (f, fp)); i++)
+                  usleep (100000);
+                if (ok)
                   type_password (copy, TARGET_FIELD, f, fp);
                 else
                   logf_ ("autofill: the prompt closed before the finger matched - nothing typed");
@@ -1019,9 +1023,20 @@ tick (void)
   el = focused_element (&pid);
   if (af_in_flight)
     {
-      /* the prompt went away (or focus moved): stop waiting for the finger */
+      /* the prompt went away (or focus moved): stop waiting for the finger. Only once it has
+       * been gone for ~2 s: SwiftUI apps (Passwords) can briefly report another element for the
+       * same field, which used to cancel the request a second after it started. */
+      static int lost;
       if (!el || !af_field || pid != af_pid || !CFEqual (el, af_field))
-        send_cancel ();
+        {
+          if (++lost >= 5)
+            {
+              lost = 0;
+              send_cancel ();
+            }
+        }
+      else
+        lost = 0;
       if (el)
         CFRelease (el);
       return;

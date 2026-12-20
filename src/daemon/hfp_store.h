@@ -31,6 +31,9 @@ int hfp_label_ok(const char *label);
 
 /* Fingers of uid, sorted by id. Returns count (0 if none), <0 on error. */
 int hfp_store_list(uid_t uid, hfp_finger *out, int max);
+/* How many fingers a user has, without reading the templates (a template file that exists and
+ * isn't empty counts): for the checks that only need "any fingers?" or a count. */
+int hfp_store_count(uid_t uid);
 int hfp_store_load(uid_t uid, int id, fp_tmpl *t);
 int hfp_store_save(uid_t uid, int id, const fp_tmpl *t);        /* existing finger */
 int hfp_store_add(uid_t uid, const char *label, const fp_tmpl *t, int *id_out);

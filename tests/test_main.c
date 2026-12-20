@@ -987,7 +987,7 @@ static void test_store(void)
     char longl[80]; memset(longl, 'x', 70); longl[70] = 0;
     CHECK(!hfp_label_ok(longl));
 
-    CHECK(hfp_store_list(501, f, 8) == 0);
+    CHECK(hfp_store_list(501, f, 8) == 0 && hfp_store_count(501) == 0);
     fp_tmpl_init(&t);
     memset(blob, 7, sizeof(blob));
     CHECK(fp_tmpl_add(&t, blob, sizeof(blob)) == 0);
@@ -996,6 +996,7 @@ static void test_store(void)
     CHECK(hfp_store_add(502, "Other user", &t, &id3) == 0 && id3 == 1);
     CHECK(hfp_store_add(501, "bad\tlabel", &t, NULL) != 0);
     CHECK(hfp_store_list(501, f, 8) == 2 && f[0].id == 1 && !strcmp(f[1].label, "Thumb"));
+    CHECK(hfp_store_count(501) == 2 && hfp_store_count(502) == 1 && hfp_store_count(503) == 0);
     /* learned areas are reported; save only overwrites existing fingers */
     CHECK(fp_tmpl_add_learned(&t, blob, sizeof(blob)) == 0);
     CHECK(hfp_store_save(501, 2, &t) == 0);
@@ -1009,8 +1010,9 @@ static void test_store(void)
     /* remove: the id is not reused while... and the next one continues */
     CHECK(hfp_store_remove(501, 1) == 0);
     CHECK(hfp_store_remove(501, 1) == -2);
-    CHECK(hfp_store_list(501, f, 8) == 1 && f[0].id == 2);
+    CHECK(hfp_store_list(501, f, 8) == 1 && f[0].id == 2 && hfp_store_count(501) == 1);
     CHECK(hfp_store_add(501, "Middle", &t, &id1) == 0 && id1 == 3);
+    CHECK(hfp_store_count(501) == hfp_store_list(501, f, 8));
     uid_t users[8];
     CHECK(hfp_store_users(users, 8) == 2);
     /* files are private */

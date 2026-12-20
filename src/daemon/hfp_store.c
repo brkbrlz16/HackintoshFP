@@ -132,6 +132,23 @@ int hfp_store_list(uid_t uid, hfp_finger *out, int max)
     return k;
 }
 
+int hfp_store_count(uid_t uid)
+{
+    static hfp_finger all[HFP_FINGERS_MAX];
+    int n = read_labels(uid, all, HFP_FINGERS_MAX);
+    if (n < 0)
+        return n;
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        char p[640];
+        struct stat sb;
+        tmpl_path(uid, all[i].id, p, sizeof(p));
+        if (stat(p, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > 0)
+            k++;                       /* label without a template: not a finger */
+    }
+    return k;
+}
+
 int hfp_store_load(uid_t uid, int id, fp_tmpl *t)
 {
     char p[640];
@@ -233,8 +250,7 @@ int hfp_store_users(uid_t *out, int max)
         unsigned long u = strtoul(e->d_name, &end, 10);
         if (!e->d_name[0] || (end && *end) || e->d_name[0] == '.')
             continue;
-        hfp_finger one[1];
-        if (hfp_store_list((uid_t)u, one, 1) > 0)
+        if (hfp_store_count((uid_t)u) > 0)
             out[n++] = (uid_t)u;
     }
     closedir(d);

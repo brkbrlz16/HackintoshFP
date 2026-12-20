@@ -45,6 +45,7 @@
 #include "hfp_logrotate.h"
 #include "hfp_usbidle.h"
 #include <utmpx.h>
+#include <libproc.h>
 
 /* ------------------------------------------------------------------ log */
 
@@ -74,6 +75,9 @@ static hfp_console      g_console = { HFP_NO_CONSOLE_USER, 0 };
 static uid_t            g_autologin = HFP_NO_CONSOLE_USER;
 static int              g_first_console = 1;  /* the first session since boot not yet seen */
 static int              g_device_ok = -1;     /* last known: -1 unknown, 0 missing, 1 ok */
+/* Something hfpd itself changed that the lock-screen message depends on: check it on the next
+ * one-second tick instead of waiting for the 15-second one. */
+static volatile int      g_lm_kick;
 static int              g_paired = -1;
 static unsigned         g_idle_gen;           /* sensor queue */
 static volatile int     g_sleeping;           /* between "will sleep" and the wake re-check */
@@ -138,6 +142,7 @@ static int64_t now_s(void) { return (int64_t)time(NULL); }
 
 static void policy_save_locked(void)
 {
+    g_lm_kick = 1;
     if (hfp_policy_save(HFP_POLICY_FILE, &g_policy) != 0)
         logf_("could not save the policy state");
 }
@@ -383,8 +388,7 @@ static void lm_update(hfp_console now)
     if (now.locked)
         return;                            /* already shown: a change now would never appear */
     struct passwd *pw = getpwuid(u);
-    hfp_finger f[1];
-    int ready = pw && hfp_store_list(u, f, 1) > 0 && user_setting(u, HFP_SET_UNLOCK, 0) &&
+    int ready = pw && hfp_store_count(u) > 0 && user_setting(u, HFP_SET_UNLOCK, 0) &&
                 hfp_secret_exists(pw->pw_name) && !pw_outdated(u) && g_device_ok != 0;
     if (!ready)
         lm_write(lm_original());           /* can't unlock by fingerprint at all */
@@ -643,7 +647,7 @@ static void ev_cb(void *ctx, const hfp_event *e)
         logf_("%s: %s", op_name(o->kind), e->message ? e->message : "measuring the empty reader");
     if ((o->prompt || o->prompt_conn) && !strcmp(e->ev, HFP_EV_RETRY)) {
         char msg[400];
-        snprintf(msg, sizeof(msg), "Not recognised. Try again (%d of %d).", e->stage + 1, e->stages);
+        snprintf(msg, sizeof(msg), "Not recognized. Try again (%d of %d).", e->stage + 1, e->stages);
         if (o->prompt_conn) {
             xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
             xpc_dictionary_set_string(m, HFP_KEY_EVENT, HFP_EV_PROMPT_UPDATE);
@@ -888,6 +892,7 @@ static void run_op(op *o)
                 xpc_dictionary_set_string(rep, HFP_KEY_LABEL, o->label);
                 reply_send(o->conn, rep);
                 logf_("enrolled '%s' (id %d) for %s", o->label, id, o->user);
+                g_lm_kick = 1;
             }
             fp_tmpl_free(&t);
         } else {
@@ -1222,6 +1227,7 @@ static void do_delete(xpc_connection_t c, xpc_object_t req)
     if (r == -2) { reply_error(c, req, HFP_ERR_NOT_FOUND, "no finger %d", id); return; }
     if (r != 0)  { reply_error(c, req, HFP_ERR_STORAGE, "could not delete finger %d", id); return; }
     logf_("deleted finger %d of %s", id, name);
+    g_lm_kick = 1;
     reply_send(c, reply_new(req));
 }
 
@@ -1310,6 +1316,7 @@ static void do_password_set(xpc_connection_t c, xpc_object_t req)
         return;
     }
     logf_("stored the login password of %s (lock screen / admin dialogs)", name);
+    g_lm_kick = 1;
     pw_mark(uid, 0, "updated");
     reply_send(c, reply_new(req));
 }
@@ -1342,6 +1349,7 @@ static void do_password_clear(xpc_connection_t c, xpc_object_t req)
         return;
     }
     logf_("removed the stored password of %s", name);
+    g_lm_kick = 1;
     reply_send(c, reply_new(req));
 }
 
@@ -1534,8 +1542,7 @@ static void do_settings_get(xpc_connection_t c, xpc_object_t req)
     if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
         return;
     xpc_object_t r = reply_new(req);
-    hfp_finger f[HFP_FINGERS_MAX];
-    int nf = hfp_store_list(uid, f, HFP_FINGERS_MAX);
+    int nf = hfp_store_count(uid);
     xpc_dictionary_set_bool(r, HFP_SET_UNLOCK, user_setting(uid, HFP_SET_UNLOCK, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_AUTOFILL, user_setting(uid, HFP_SET_AUTOFILL, 0) != 0);
     xpc_dictionary_set_bool(r, HFP_SET_LOCK_MESSAGE, hfp_settings_bool(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, 0) != 0);
@@ -1605,6 +1612,7 @@ static void run_script(xpc_connection_t c, xpc_object_t req, const char *script,
 
 static void do_settings_set(xpc_connection_t c, xpc_object_t req)
 {
+    g_lm_kick = 1;
     uid_t uid; char name[64];
     if (resolve_user(c, req, &uid, name, sizeof(name)) != 0)
         return;
@@ -1712,8 +1720,22 @@ static void do_autofill(xpc_connection_t c, xpc_object_t req)
     o->tries = clamp(xpc_dictionary_get_int64(req, HFP_KEY_TRIES), 1, HFP_TRIES_MAX, 3);
     o->conn = xpc_retain(c);
     o->req = xpc_retain(req);
-    logf_("autofill: waiting for %s's finger (prompt of pid %lld)", o->user,
-          (long long)xpc_dictionary_get_int64(req, HFP_KEY_CLIENT_PID));
+    pid_t cpid = (pid_t)xpc_dictionary_get_int64(req, HFP_KEY_CLIENT_PID);
+    logf_("autofill: waiting for %s's finger (prompt of pid %lld)", o->user, (long long)cpid);
+    /* The panel, as for admin requests ("Passwords wants to fill in your password"). It must
+     * not take the focus from the prompt's field - the panel app knows that from the kind. No
+     * fallback dialog when the panel app isn't running: that one would take the focus. */
+    char path[PROC_PIDPATHINFO_MAXSIZE] = "", app[256] = "";
+    if (cpid > 0 && proc_pidpath(cpid, path, sizeof(path)) > 0) {
+        const char *b = strstr(path, ".app/");
+        if (b) {                                   /* ".../Passwords.app/Contents/MacOS/x" */
+            const char *s = b;
+            while (s > path && s[-1] != '/') s--;
+            snprintf(app, sizeof(app), "%.*s", (int)(b - s), s);
+            path[b - path + 4] = 0;                /* the .app bundle, for its icon */
+        }
+    }
+    panel_show(o, g_op_gen + 1, euid, HFP_KIND_AUTOFILL, app, "", path);
     start_op(o);
 }
 
@@ -1761,13 +1783,13 @@ static void do_prompt_answer(xpc_connection_t c, xpc_object_t req)
     unsigned gen = (unsigned)xpc_dictionary_get_int64(req, HFP_KEY_GEN);
     const char *a = xpc_dictionary_get_string(req, HFP_KEY_ANSWER);
     if (c == g_prompt_conn && g_busy && g_busy->prompt_conn && g_busy->gen == gen && a &&
-        (g_busy->kind == OP_AUTHORIZE || g_busy->kind == OP_VERIFY)) {
+        (g_busy->kind == OP_AUTHORIZE || g_busy->kind == OP_VERIFY || g_busy->kind == OP_AUTOFILL)) {
         if (!strcmp(a, HFP_ANSWER_CANCEL)) {
             g_busy->user_cancel = 1;            /* the whole request, like Cancel in macOS's dialog */
             g_engine.cancel = 1;
         } else if (!strcmp(a, HFP_ANSWER_USE_PASSWORD)) {
             g_engine.cancel = 1;
-            logf_("authorize: 'Use Password' chosen");
+            logf_("%s: 'Use Password' chosen", op_name(g_busy->kind));
         }
     }
     reply_send(c, reply_new(req));
@@ -2295,7 +2317,14 @@ static void console_poll(void)
         debug_cleanup();
     if (ticks % 600 == 2)
         log_rotate_check();
-    lm_update(now);
+    /* The lock-screen message: every 15 s for what happens without hfpd (the 48 hours running
+     * out, your own message set in System Settings), right away after hfpd's own changes and
+     * when the console user or the lock changes. Was every second: each check reads the
+     * preferences and the keychain. */
+    if (g_lm_kick || ticks % 15 == 1 || now.uid != was.uid || now.locked != was.locked) {
+        g_lm_kick = 0;
+        lm_update(now);
+    }
     usage_tick();
     if (now.uid == was.uid && now.locked == was.locked)
         return;
@@ -2541,9 +2570,8 @@ int main(int argc, char **argv)
         uid_t users[64];
         int nu = hfp_store_users(users, 64);
         for (int i = 0; i < nu; i++) {
-            hfp_finger f[1];
             char p[512];
-            if (hfp_store_list(users[i], f, 1) <= 0) continue;
+            if (hfp_store_count(users[i]) <= 0) continue;
             user_settings_path(users[i], p, sizeof(p));
             if (hfp_settings_get(p, HFP_SET_UNLOCK, NULL, 0) != 0 &&
                 hfp_settings_set(p, HFP_SET_UNLOCK, "1") == 0)
