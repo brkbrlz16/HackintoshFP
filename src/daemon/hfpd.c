@@ -413,6 +413,9 @@ static void lm_enable(int on)
         g_lm_last[1] = 0;
         lm_update(hfp_console_get());
     } else {
+        /* one last look while still on: a message of your own set since the last check (every
+         * 15 s since 0.14.16) is kept and is what goes back */
+        lm_update(hfp_console_get());
         hfp_settings_set(HFP_SETTINGS_FILE, HFP_SET_LOCK_MESSAGE, "0");
         hfp_lw_text_set(lm_original());
         g_lm_last[0] = 0;
