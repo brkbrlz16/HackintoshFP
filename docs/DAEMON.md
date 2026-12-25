@@ -186,6 +186,12 @@ misbehave: `sudo hfp-admin disable` (sudo itself isn't affected).
 `hfp-admin watch` shows which rule a dialog uses; `sudo hfp-admin enable RIGHT`
 adds one that isn't covered.
 
+App Store installs in the background are left to macOS (since 0.14.17): Apple's
+installer asks for `system.install.software` without allowing a dialog, and macOS
+turns that down silently. The fingerprint rule can't see that no dialog was
+allowed, so it used to show the panel out of nowhere. The log says
+"background App Store install - left to macOS" when it happens.
+
 ## When it asks for your password instead (Touch ID's rules)
 
 - **After a restart**, until you've used your password once. Logging in at the

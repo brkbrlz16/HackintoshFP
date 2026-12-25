@@ -1454,6 +1454,24 @@ static void on_prompt_button(void *ctx)
     });
 }
 
+/* An App Store install in the background: Apple's installd asks for the right on behalf of
+ * appstoreagent, without allowing a dialog (flags 4, partial rights only). macOS's own rule
+ * then says no without showing anything. But authd doesn't check that flag for a rule made of
+ * mechanisms, like ours, and doesn't tell the plugin either - so these are recognised by who
+ * asks. If appstoreagent asks by itself, the caller is the same process and the panel shows. */
+static int background_store_install(const char *client, int64_t client_pid, int64_t caller_pid)
+{
+    static const char agent[] =
+        "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstoreagent";
+    char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+    if (!client || strcmp(client, agent) || caller_pid <= 0 || caller_pid == client_pid)
+        return 0;
+    if (proc_pidpath((int)caller_pid, path, sizeof(path)) <= 0)
+        return 0;
+    const char *base = strrchr(path, '/');
+    return !strncmp(path, "/System/", 8) && base && !strcmp(base, "/installd");
+}
+
 /* Root only (the plugin runs as root in authorizationhost), and only with someone at the
  * console with the screen unlocked: admin dialogs are for the person at the Mac. */
 static void do_authorize(xpc_connection_t c, xpc_object_t req)
@@ -1473,6 +1491,11 @@ static void do_authorize(xpc_connection_t c, xpc_object_t req)
     logf_("authorize: %s requested by %s (pid %lld, submitted by pid %lld)", right ? right : "?",
           client ? client : "?", (long long)cpid,
           (long long)xpc_dictionary_get_int64(req, HFP_KEY_CALLER_PID));
+    if (background_store_install(client, cpid, xpc_dictionary_get_int64(req, HFP_KEY_CALLER_PID))) {
+        logf_("authorize: background App Store install - left to macOS, no panel");
+        reply_error(c, req, HFP_ERR_PERMISSION, "background App Store install: left to macOS");
+        return;
+    }
 
     /* the follow-up requests of one action, moments after a touch */
     char ruser[64] = "";

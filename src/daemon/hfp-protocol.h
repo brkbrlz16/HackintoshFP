@@ -45,7 +45,7 @@
 #ifndef HFP_PROTOCOL_H
 #define HFP_PROTOCOL_H
 
-#define HFP_VERSION        "0.14.16"
+#define HFP_VERSION        "0.14.17"
 
 #define HFP_SERVICE_NAME   "org.hackintoshfp.hfpd"
 #define HFP_HOME           "/usr/local/hackintoshfp"
@@ -107,7 +107,7 @@
 #define HFP_KEY_RIGHT     "right"        /* authorize: the right being requested */
 #define HFP_KEY_CLIENT    "client"       /* authorize: path of the app asking */
 #define HFP_KEY_CLIENT_PID "client-pid"  /* authorize: that app's pid (0 = unknown) */
-#define HFP_KEY_CALLER_PID "caller-pid"  /* authorize: process that submitted it (log only) */
+#define HFP_KEY_CALLER_PID "caller-pid"  /* authorize: process that submitted it */
 #define HFP_KEY_REUSED    "reused"       /* authorize: approved from the touch moments ago */
 #define HFP_KEY_SETTING   "setting"      /* settings-set: which switch (HFP_SET_*) */
 #define HFP_KEY_VALUE     "value"        /* settings-set: bool */
