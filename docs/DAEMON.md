@@ -19,7 +19,8 @@ What it does on its own:
 ## Install
 
 From the CI run, download **hackintoshfp-daemon-pkg** and open the `.pkg`
-(it's unsigned: right-click > Open, or `sudo installer -pkg <file> -target /`).
+(it's unsigned: allow it in System Settings > Privacy & Security > Open Anyway,
+or use `sudo installer -pkg <file> -target /`).
 Upgrading = install the new one; your fingers, key, calibration and switches are
 kept. A fresh install starts with **every switch off**: turn on what you want in
 the Fingerprint & Password pane (it offers them after your first finger) or with

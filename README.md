@@ -1,62 +1,100 @@
 # HackintoshFP
 
-macOS support for the **Goodix 27c6:5125** fingerprint reader of the Huawei
-MateBook 16 (USB, Windows Hello), on a Hackintosh (OpenCore, macOS Tahoe).
+Fingerprint support for macOS on the Huawei MateBook 16, using its built-in **Goodix 27c6:5125** sensor.
+It works much like Touch ID, runs entirely in user space and needs no kext.
 
-## Status
+This repository is the background service. The settings pane and the fingerprint panel are in
+**[HackintoshFPGUI](https://github.com/brkbrlz16/HackintoshFPGUI)**.
 
-| Milestone | State |
+> [!WARNING]
+> Tested on one laptop only: a Huawei MateBook 16 (Ryzen 7 5800H) with macOS Tahoe 26.7.1. Other laptops with
+> this sensor may behave differently. Use it at your own risk, and keep your password at hand.
+
+## What it does
+
+- Unlocks the lock screen
+- Wakes the Mac from sleep and unlocks it with the same touch
+- Approves administrator requests, such as installing software
+- Approves `sudo` in Terminal
+- Fills in your login password when macOS asks for it, for example in the Passwords app
+- Lets macOS suspend the sensor's USB port while it isn't used
+
+Your password always keeps working. As with Touch ID, it's required after a restart, after logging out, after
+48 hours without using it, and after 5 fingers that aren't recognized.
+
+## What it can't do
+
+There is no Secure Enclave, so this isn't real Touch ID. Apple Pay, Touch ID inside other apps and Safari's Touch ID
+prompt for saved passwords can't work.
+
+## Before you install
+
+- **Check your sensor.** Its USB ID must be `27c6:5125`:
+  ```sh
+  ioreg -rn "Goodix Fingerprint Device" -l -w0 -d1 | grep -E '"idVendor"|"idProduct"'
+  ```
+  It should show `"idVendor" = 10182` and `"idProduct" = 20773`. If it shows nothing, macOS doesn't see this sensor.
+- **It writes a pairing key to the sensor**, once at every start of macOS. Windows writes its own again when it
+  boots, so Windows Hello keeps working on the test laptop. Firmware is never touched: the erase and flash commands
+  are blocked in the code.
+- **Your login password is stored** in the System keychain if you turn on unlocking, autofill or administrator
+  requests, because macOS needs it for those. Only root can read it.
+  [More about this](docs/DAEMON.md#lock-screen).
+- **Fingerprints stay on your Mac.** The sensor only sends images and doesn't store any fingerprints.
+
+## Install
+
+1. Get both packages from the latest successful run under **Actions** in each repository (you need to be signed in
+   to GitHub): `hackintoshfp-daemon-pkg` here and `HackintoshFPGUI-pkg` in
+   [HackintoshFPGUI](https://github.com/brkbrlz16/HackintoshFPGUI).
+2. Open the HackintoshFP package first, then the HackintoshFPGUI one. They aren't signed, so macOS blocks them at
+   first: go to **System Settings > Privacy & Security** and click **Open Anyway**.
+3. Open **System Settings > Fingerprint & Password**, at the bottom of the sidebar, and add a fingerprint.
+4. Choose what to use it for. Every switch is off on a new install.
+5. For unlocking and autofill, turn on **HFP Agent** in **Privacy & Security > Accessibility**.
+
+To upgrade, install the new packages over the old ones. Your fingerprints and settings are kept.
+
+## If something doesn't work
+
+```sh
+hfpctl doctor          # checks everything and says what to fix
+sudo hfpctl pause      # turns fingerprint off everywhere; "resume" turns it back on
+```
+
+If your fingerprints stop being recognized, use **Recalibrate...** in the pane. If the sensor is missing completely,
+check that macOS still sees it on USB with the command above.
+
+When you open an issue, please include the output of `hfpctl doctor`, your laptop model and your macOS version.
+
+## Uninstall
+
+```sh
+sudo hfp-uninstall
+```
+
+This removes everything, including the pane, your fingerprints and the stored password, and puts macOS's own rules
+back. Please don't delete `/usr/local/hackintoshfp` by hand: the uninstaller needs the backups in it.
+
+## More
+
+| | |
 |---|---|
-| 0. Read-only probe (`fpprobe`): firmware, chip ID, OTP, pairing records | done |
-| 1. Windows key reuse: blocked - the driver seals its key with a secret we can't reproduce | abandoned |
-| 1b. `fppair`: macOS's own pairing key, TLS session, image capture, finger detection | done |
-| 2. `fpmatch` enroll + match (SIGFM/OpenCV 4): calibration, two-round enrollment, learning | done (0.11 retunes the cut-offs) |
-| 3. `hfpd` background service + `hfpctl` + fingerprint for `sudo` (see `docs/DAEMON.md`) | done |
-| 4. Lock screen and admin dialogs | done |
-| 4b. Switches for the pane, lock-screen message, wake on a dark display, macOS password prompts, Touch ID-style panel for admin requests and sudo, `hfpctl doctor` / `calibrate` / `debug` (0.13) | done |
-| 5. Fingerprint & Password pane + admin panel: the **HackintoshFPGUI** repo, its own installer | done |
-| 6. USB suspend while unused (default on), wake by touch that unlocks with the waking finger, `hfpctl pause` / `resume`, an uninstaller that removes everything (0.14.1-0.14.17; 0.14.17: no more fingerprint panel for App Store installs in the background, which macOS never asks about; 0.14.16: autofill shows the panel (with HackintoshFPGUI 0.1.14) and no longer gives up a second after it starts; lighter at idle - the lock-screen message is checked every 15 s and right after hfpd's own changes instead of every second, and "any fingers?" no longer reads the fingerprint files; 0.14.15: says "sensor" like Apple in sudo and the lock-screen message, and no false lock-screen-message errors at shutdown; 0.14.14: the saved calibration can no longer creep after finger lifts, one stale zone is noticed and re-measured at once, doctor's suspend minutes are only the real last hour, and a watchdog logs what keeps the reader awake if it stops suspending; 0.14.13: installs into `/usr/local/hackintoshfp` instead of `/usr/local/hack-touchid` (nothing is moved: uninstall the old version first and set up again), credits completed, hfp-admin keeps an admin rule's backup if putting the original back ever fails (and `disable` restores it); 0.14.12: 0.14.10 without the pane-removal change (admin dialogs exactly as in 0.14.9); 0.14.10: quick taps count right after a touch-wake, the pane can show which finger is on the reader; 0.14.9: touch-wake without a sensor reset, as an experiment (`hfpctl set wake-keep-sensor off` undoes it); 0.14.8: Accessibility status kept up to date, lightly resting fingers found sooner after a touch-wake; 0.14.6-0.14.7: the reader's identity remembered and read reliably, so the saved calibration is always used, and Recalibrate keeps the old one until confirmed; 0.14.5: a fresh pairing key once per boot, as Windows does; 0.14.3: macOS's own idle suspend, a detailed reader log with `hfpctl debug on`; 0.14.4: calibration taken with a finger on is refused or redone, re-pairing when the reader stops sending pictures) | **this build** |
-
-## The reader
-
-- USB CDC-ACM device. On macOS `AppleUSBCDCCompositeDevice` sits on the device
-  but no driver takes the interfaces, so a user-space program can claim them.
-  No kext is needed: the service also lets macOS suspend the reader's USB port
-  while it's unused (an idle timeout on interface 0), from user space.
-- STM32 MCU running Goodix firmware `GF_ST411SEC_APP_12508` (the Windows driver
-  1.1.125.12 carries this exact image), SPI sensor "ChicagoHS" 80x64.
-- Commands in plain A0 frames; images over TLS 1.2 PSK
-  (`TLS-PSK-WITH-AES-128-GCM-SHA256`), with the host as the TLS server.
-- The PSK is stored on the reader inside a "white-box" AES-256-GCM envelope,
-  which the reader does not hand back. The Windows driver also stores a
-  DPAPI-sealed copy on the reader (record 0xBB010002) and unseals it at start.
-  The reader reports SHA-256 of the envelope (0xBB020003), so a recovered key
-  can be checked without TLS or any write.
-- Fingerprints are not stored on the reader: it only sends images. Each OS
-  keeps its own enrolled fingers.
+| [docs/DAEMON.md](docs/DAEMON.md) | The service, all `hfpctl` commands, and how each part works |
+| [docs/RUNNING.md](docs/RUNNING.md) | The low-level test tools `fpprobe`, `fppair` and `fpmatch` |
+| [docs/READER.md](docs/READER.md) | Technical notes about the sensor |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 
 ## Building
 
-GitHub Actions builds on `macos-26-intel` (see `.github/workflows/build.yml`)
-and uploads the tools (`hackintoshfp-macos-x86_64`) and the service installer
-(`hackintoshfp-daemon-pkg`). libusb, OpenSSL and OpenCV are linked
-statically, so the binaries need nothing from Homebrew. All three come from
-`scripts/build-deps.sh` (OpenCV: only the four modules the matcher uses - core,
-imgproc, features2d, flann), cached between CI runs: Homebrew no longer builds
-Intel bottles, so `brew install` compiles from source every time.
+GitHub Actions builds everything on `macos-26-intel`. On an Intel Mac with Xcode's command line tools and CMake:
 
-Locally on a Mac: `bash scripts/build-deps.sh && make && make test && make pkg`
-(the Makefile uses `deps/` when it's there, else Homebrew's libusb, openssl@3
-and opencv@4).
+```sh
+bash scripts/build-deps.sh    # libusb, OpenSSL and OpenCV; only needed once
+make && make test && make pkg
+```
 
-`make test` runs the protocol code against a simulated reader: frame
-encoding against captured frames, the read-only allowlist, the key envelope
-against an independent Python implementation, and every probe outcome
-(shaped like the real reader, Windows-paired, never paired, Linux-paired,
-damaged key, bootloader mode, silent reader), the DPAPI header parser and
-the key check.
-
-Running it: see [docs/RUNNING.md](docs/RUNNING.md).
+The libraries are linked statically, so the result needs nothing from Homebrew.
 
 ## Credits and licence
 
